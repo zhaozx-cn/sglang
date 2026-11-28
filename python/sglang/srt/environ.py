@@ -1332,6 +1332,11 @@ class Envs:
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Select the ops-transformer flash_attn operator for causal paged prefill.
+    # Unset keeps the default: enabled on Ascend 950 when prefill graphs are
+    # captured (or when ASCEND_USE_FA is set), otherwise the FIA path is used.
+    # Set to 1 to force it, 0 to force FIA.
+    SGLANG_NPU_USE_FLASH_ATTN = EnvBool(None)
 
     # ===================================================================
     # MUSA

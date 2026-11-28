@@ -48,6 +48,11 @@ from sglang.srt.layers.dcp.layout import get_dcp_chain_spec_lens, get_dcp_lens
 from sglang.srt.layers.radix_attention import AttentionType
 from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import (
@@ -95,6 +100,28 @@ def _reshape_kv_for_fia_nz(
     return tensor.view(-1, 1, num_heads * head_dim // tile_size, page_size, tile_size)
 
 
+def _load_vendor_flash_attn():
+    """Import the ops-transformer flash_attn pair, or return None.
+
+    The vendor exposes the operators both as ``cann_ops_transformer.ops``
+    attributes and at package level depending on the build; either namespace is
+    accepted as long as both the operator and its metadata builder resolve.
+    Import failures (missing package or CANN runtime) fall back to FIA.
+    """
+    import importlib
+
+    for module_name in ("cann_ops_transformer.ops", "cann_ops_transformer"):
+        try:
+            module = importlib.import_module(module_name)
+        except Exception:
+            continue
+        flash_attn = getattr(module, "flash_attn", None)
+        flash_attn_metadata = getattr(module, "flash_attn_metadata", None)
+        if flash_attn is not None and flash_attn_metadata is not None:
+            return flash_attn, flash_attn_metadata
+    return None
+
+
 @dataclass
 class ForwardMetadata:
     # calculated map for kv positions [bs * maxseqlen]
@@ -130,6 +157,14 @@ class ForwardMetadata:
     fa_metadata: Optional[torch.Tensor] = None
     # Q-scale layout shared by the scheduling plan and query quantization.
     fa_layout_q_descale: str = "TND"
+
+    # ops-transformer flash_attn prefill inputs. Unlike FIA, every one of them
+    # is a device tensor, so the attention call has no host-side length list and
+    # can stay inside a captured prefill segment. Rebuilt in place per forward.
+    flash_attn_cu_seqlens_q: Optional[torch.Tensor] = None  # int32 [bs + 1]
+    flash_attn_seqused_kv: Optional[torch.Tensor] = None  # int32 [bs]
+    flash_attn_plan: Optional[torch.Tensor] = None  # int32 scheduling metadata
+    flash_attn_plan_key: Optional[tuple] = None  # (q heads, kv heads, D, Dv)
 
     # DCP per-request lengths and decode inputs
     dcp_seq_lens_cpu_int: Optional[torch.Tensor] = None
@@ -555,6 +590,230 @@ class AscendAttnBackend(AttentionBackend):
 
         self.attn_cp_size = get_parallel().attn_cp_size
 
+        # ops-transformer flash_attn prefill path. Its sequence lengths are
+        # device tensors instead of FIA's host IntArrays, so the call has no
+        # host-side input list and needs no per-layer device-to-host read. That
+        # is what makes it usable while replaying a captured prefill graph
+        # (--cuda-graph-backend-prefill=breakable), where the eager attention
+        # break reruns at replay.
+        self.use_flash_attn_prefill = False
+        if self._want_flash_attn_prefill():
+            self.use_flash_attn_prefill = self._init_flash_attn_prefill()
+
+    def _want_flash_attn_prefill(self) -> bool:
+        """Whether to try the ops-transformer flash_attn prefill path.
+
+        Enabled on Ascend 950 whenever prefill graphs are captured (the case
+        the device-only signature exists for) or when the legacy
+        ``ASCEND_USE_FA`` switch asks for a flash-attention prefill.
+        ``SGLANG_NPU_USE_FLASH_ATTN`` overrides the default in both directions.
+        """
+        if self.use_mla or self.is_draft_worker or self.is_dllm_model:
+            return False
+        if self.use_quant_flash_attn:
+            # QFA already owns the prefill attention on MXFP8 KV models.
+            return False
+        if envs.SGLANG_NPU_USE_FLASH_ATTN.is_set():
+            return bool(envs.SGLANG_NPU_USE_FLASH_ATTN.get())
+        return self.use_fa or check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+
+    def _init_flash_attn_prefill(self) -> bool:
+        """Import the operator and enable the path, or explain why not."""
+        if not is_npu_arch35():
+            logger.info(
+                "ops-transformer flash_attn requires Ascend 950 (arch35); "
+                "keeping the FIA prefill path."
+            )
+            return False
+        operators = _load_vendor_flash_attn()
+        if operators is None:
+            logger.warning(
+                "cann-ops-transformer is unavailable; keeping the FIA "
+                "prefill path. Install it to enable the prefill "
+                "flash_attn operator."
+            )
+            return False
+        self.flash_attn, self.flash_attn_metadata = operators
+        logger.info(
+            "Ascend prefill attention uses the ops-transformer flash_attn "
+            "operator (device-only sequence lengths)."
+        )
+        return True
+
+    def _supports_flash_attn_layer(
+        self,
+        layer: RadixAttention,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+    ) -> bool:
+        """Static shape/dtype gates the flash_attn operator documents."""
+        d, d_v = layer.qk_head_dim, layer.v_head_dim
+        if not ((d == d_v and d in (64, 72, 128, 256)) or (d == 192 and d_v == 128)):
+            return False
+        dtype = q.dtype
+        if dtype not in (torch.bfloat16, torch.float16):
+            return False
+        return k_cache.dtype == dtype and v_cache.dtype == dtype
+
+    def _prepare_flash_attn_metadata(self, forward_batch: ForwardBatch) -> None:
+        """Build the device-only length tensors the prefill call consumes.
+
+        Nothing here reads a device value back to the host: ``cu_seqlens_q`` is
+        a device-side cumsum of the extend lengths and ``seqused_kv`` is a
+        straight copy of ``seq_lens``. The scheduling plan is built lazily in
+        :py:meth:`_flash_attn_plan` because it also depends on the layer heads.
+        """
+        metadata = self.forward_metadata
+        if forward_batch.extend_seq_lens is None or forward_batch.seq_lens is None:
+            return
+        bs = forward_batch._original_batch_size or forward_batch.batch_size
+        extend_seq_lens = forward_batch.extend_seq_lens[:bs]
+        if metadata.flash_attn_seqused_kv is None or (
+            metadata.flash_attn_seqused_kv.numel() != bs
+        ):
+            metadata.flash_attn_seqused_kv = torch.empty(
+                bs, dtype=torch.int32, device=self.device
+            )
+            metadata.flash_attn_cu_seqlens_q = torch.zeros(
+                bs + 1, dtype=torch.int32, device=self.device
+            )
+            metadata.flash_attn_plan = None
+            metadata.flash_attn_plan_key = None
+        # copy_ casts, so seq_lens may be int64 on device.
+        metadata.flash_attn_seqused_kv.copy_(forward_batch.seq_lens[:bs])
+        torch.cumsum(
+            extend_seq_lens,
+            dim=0,
+            dtype=torch.int32,
+            out=metadata.flash_attn_cu_seqlens_q[1:],
+        )
+
+    def _flash_attn_plan(self, layer: RadixAttention) -> torch.Tensor:
+        """Scheduling metadata shared by every layer with the same head shape."""
+        metadata = self.forward_metadata
+        key = (
+            layer.tp_q_head_num,
+            layer.tp_k_head_num,
+            layer.qk_head_dim,
+            layer.v_head_dim,
+        )
+        if metadata.flash_attn_plan is not None and metadata.flash_attn_plan_key == key:
+            return metadata.flash_attn_plan
+        extra = {}
+        if layer.qk_head_dim != layer.v_head_dim:
+            # The metadata op cannot infer V's head dim from tensors.
+            extra["head_dim_v"] = layer.v_head_dim
+        metadata.flash_attn_plan = self.flash_attn_metadata(
+            layer.tp_q_head_num,
+            layer.tp_k_head_num,
+            layer.qk_head_dim,
+            cu_seqlens_q=metadata.flash_attn_cu_seqlens_q,
+            seqused_kv=metadata.flash_attn_seqused_kv,
+            max_seqlen_q=-1,
+            max_seqlen_kv=-1,
+            mask_mode=3,
+            win_left=-1,
+            win_right=-1,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            layout_out="TND",
+            **extra,
+        )
+        metadata.flash_attn_plan_key = key
+        return metadata.flash_attn_plan
+
+    def _forward_flash_attn_prefill(
+        self,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        layer: RadixAttention,
+        forward_batch: ForwardBatch,
+    ) -> torch.Tensor:
+        """Causal paged prefill through ``cann_ops_transformer.flash_attn``."""
+        metadata = self.forward_metadata
+        num_token_padding = q.shape[0]
+        query = q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim)
+        real_tokens = forward_batch.global_num_token_non_padded_cpu
+        if real_tokens is not None and real_tokens < query.shape[0]:
+            query = query[:real_tokens]
+        if query.shape[0] == 0:
+            return q.new_zeros(
+                (num_token_padding, layer.tp_q_head_num * layer.v_head_dim)
+            )
+        bs = metadata.flash_attn_seqused_kv.shape[0]
+        attn_output, _ = self.flash_attn(
+            query,
+            k_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim),
+            v_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim),
+            block_table=metadata.block_tables[:bs],
+            cu_seqlens_q=metadata.flash_attn_cu_seqlens_q,
+            seqused_kv=metadata.flash_attn_seqused_kv,
+            # Same fixed 2048x2048 int8 causal mask the QFA prefill path feeds
+            # the sibling ops-transformer operator.
+            attn_mask=self.mix_mask,
+            metadata=self._flash_attn_plan(layer),
+            softmax_scale=layer.scaling,
+            mask_mode=3,
+            win_left=-1,
+            win_right=-1,
+            max_seqlen_q=-1,
+            max_seqlen_kv=-1,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            layout_out="TND",
+            return_softmax_lse=False,
+        )
+        attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        if attn_output.shape[0] != num_token_padding:
+            attn_output = torch.cat(
+                [
+                    attn_output,
+                    attn_output.new_zeros(
+                        num_token_padding - attn_output.shape[0],
+                        attn_output.shape[1],
+                    ),
+                ],
+                dim=0,
+            )
+        return attn_output
+
+    def _can_use_flash_attn_prefill(
+        self,
+        layer: RadixAttention,
+        q: torch.Tensor,
+        k_cache: torch.Tensor,
+        v_cache: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *,
+        sinks: Optional[torch.Tensor],
+        is_cp_mode: bool,
+    ) -> bool:
+        """Whether this layer can take the flash_attn prefill path."""
+        if not getattr(self, "use_flash_attn_prefill", False) or is_cp_mode:
+            return False
+        metadata = self.forward_metadata
+        if metadata is None or metadata.flash_attn_cu_seqlens_q is None:
+            return False
+        if layer.is_cross_attention or layer.attn_type != AttentionType.DECODER:
+            return False
+        # The operator's mask_mode=4 window path is not wired; keep SWA layers
+        # on FIA. Encoder-only / logit-capped / alibi / LSE layers keep their
+        # paths, as do models pinned to native SDPA for accuracy.
+        if layer.sliding_window_size not in (-1, None):
+            return False
+        if forward_batch.encoder_lens is not None or forward_batch.mha_return_lse:
+            return False
+        if (
+            sinks is not None
+            or layer.logit_cap != 0
+            or getattr(self, "use_alibi", False)
+            or getattr(self, "use_native_sdpa", False)
+        ):
+            return False
+        return self._supports_flash_attn_layer(layer, q, k_cache, v_cache)
+
     def _is_swa_layer(self, layer: RadixAttention) -> bool:
         return (
             self.is_hybrid_swa
@@ -977,7 +1236,20 @@ class AscendAttnBackend(AttentionBackend):
             self._prepare_paged_mtp_metadata(
                 self.forward_metadata, forward_batch.seq_lens
             )
+        if getattr(self, "use_flash_attn_prefill", False) and (
+            self._is_flash_attn_prefill_mode(forward_batch.forward_mode)
+        ):
+            self._prepare_flash_attn_metadata(forward_batch)
         self.graph_mode = False
+
+    @staticmethod
+    def _is_flash_attn_prefill_mode(forward_mode: ForwardMode) -> bool:
+        """Plain prefill modes: speculative verify/extend keep their own path."""
+        return (
+            forward_mode.is_extend()
+            and not forward_mode.is_target_verify()
+            and not forward_mode.is_draft_extend_v2()
+        )
 
     def _create_forward_metadata(self) -> ForwardMetadata:
         """Create the metadata object for one forward pass."""
@@ -2451,6 +2723,19 @@ class AscendAttnBackend(AttentionBackend):
                         dim=0,
                     )
                 return attn_output
+
+            if not kwargs.get("return_lse") and self._can_use_flash_attn_prefill(
+                layer,
+                q,
+                k_cache,
+                v_cache,
+                forward_batch,
+                sinks=sinks,
+                is_cp_mode=is_cp_mode,
+            ):
+                return self._forward_flash_attn_prefill(
+                    q, k_cache, v_cache, layer, forward_batch
+                )
 
             if sinks is not None or (self._is_swa_layer(layer) and self.use_fia):
                 # Use SWA block tables if hybrid SWA is enabled for this layer
