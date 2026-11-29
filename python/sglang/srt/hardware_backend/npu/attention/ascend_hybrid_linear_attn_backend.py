@@ -16,6 +16,12 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
 from sglang.srt.layers.attention.mamba.mamba2_metadata import (
     ForwardMetadata,
 )
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    Phase,
+    check_cuda_graph_backend,
+)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
@@ -251,6 +257,26 @@ class AscendMamba2AttnBackend(AscendMambaAttnBackendBase):
     pass
 
 
+class AscendPrefillGraphCapture:
+    """Per-bucket capture result of both prefill graph providers.
+
+    A hybrid prefill graph can record two independent things: the full-attention
+    layers' flash-attn prefill launch and the linear layers' GDN extend. The
+    runner treats whatever the backend returns as opaque (it only hands it back at
+    replay), so this object carries the two provider metadata objects.
+
+    ``full`` is the full-attention backend's own capture object (it holds the
+    flash-attn prefill state) and ``linear`` is the linear backend's capacity
+    tables. Either may be None when that provider is eager for this backend.
+    """
+
+    __slots__ = ("full", "linear")
+
+    def __init__(self, full, linear) -> None:
+        self.full = full
+        self.linear = linear
+
+
 class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
     def __init__(
         self,
@@ -259,6 +285,124 @@ class AscendHybridLinearAttnBackend(HybridLinearAttnBackend):
         full_attn_layers: list[int],
     ):
         super().__init__(full_attn_backend, linear_attn_backend, full_attn_layers)
+        # Breakable prefill graphs can capture BOTH providers of a hybrid model:
+        # the full-attention layers record the flash-attn prefill kernel and the
+        # linear layers record the GDN extend. The shared wrapper only follows the
+        # linear provider and disables itself as soon as the full-attention backend
+        # opts in, which would drop the linear capture, so own the union here and
+        # drive both hooks below.
+        self._prefill_graph_full = bool(
+            getattr(
+                full_attn_backend,
+                "use_captured_forward_metadata_for_breakable_cuda_graph",
+                False,
+            )
+        )
+        self._prefill_graph_linear = bool(
+            linear_attn_backend.supports_prefill_graph_extend()
+        )
+        self.use_captured_forward_metadata_for_breakable_cuda_graph = bool(
+            check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+            and (self._prefill_graph_full or self._prefill_graph_linear)
+        )
+        if self.use_captured_forward_metadata_for_breakable_cuda_graph:
+            # A replay may only use the bucket when every captured provider fits
+            # it, so the admitted batch size is the tighter of the two caps.
+            caps = [
+                int(cap)
+                for cap in (
+                    getattr(full_attn_backend, "prefill_cuda_graph_max_batch_size", None),
+                    getattr(linear_attn_backend, "prefill_graph_max_seqs", None),
+                )
+                if cap
+            ]
+            if caps:
+                self.prefill_cuda_graph_max_batch_size = min(caps)
+            # The fixed context limit is owned by the full-attention provider.
+            self.supports_prefill_cuda_graph_max_context_size = bool(
+                getattr(
+                    full_attn_backend,
+                    "supports_prefill_cuda_graph_max_context_size",
+                    False,
+                )
+            )
+            self.prefill_cuda_graph_default_max_seq_len = getattr(
+                full_attn_backend, "prefill_cuda_graph_default_max_seq_len", None
+            )
+
+    def _full_prefill_graph_wanted(self) -> bool:
+        return self._prefill_graph_full and bool(
+            getattr(self.full_attn_backend, "use_flash_attn_prefill_graph", False)
+        )
+
+    def init_forward_metadata_for_breakable_cuda_graph_capture(
+        self, forward_batch: ForwardBatch
+    ):
+        """Capture-time metadata for every provider this backend records."""
+
+        full_metadata = None
+        if self._full_prefill_graph_wanted():
+            full_metadata = (
+                self.full_attn_backend.init_forward_metadata_for_breakable_cuda_graph_capture(
+                    forward_batch
+                )
+            )
+        else:
+            self.full_attn_backend.init_forward_metadata(forward_batch)
+
+        linear_metadata = None
+        if self._is_plain_extend(forward_batch) and self._prefill_graph_linear:
+            linear_metadata = self.linear_attn_backend.init_prefill_graph_metadata(
+                forward_batch
+            )
+        elif not forward_batch.forward_mode.is_draft_extend_v2():
+            self.linear_attn_backend.init_forward_metadata(forward_batch)
+
+        if full_metadata is None and linear_metadata is None:
+            return None
+        return AscendPrefillGraphCapture(full=full_metadata, linear=linear_metadata)
+
+    def prepare_forward_metadata_for_breakable_cuda_graph_replay(
+        self,
+        capture_metadata,
+        forward_batch: ForwardBatch,
+        *,
+        static_forward_batch: Optional[ForwardBatch] = None,
+    ) -> None:
+        """Refresh every captured provider's tables in place, then the rest eagerly."""
+
+        full_metadata = getattr(capture_metadata, "full", None)
+        linear_metadata = getattr(capture_metadata, "linear", None)
+        if full_metadata is not None:
+            self.full_attn_backend.prepare_forward_metadata_for_breakable_cuda_graph_replay(
+                full_metadata,
+                forward_batch,
+                static_forward_batch=static_forward_batch,
+            )
+        else:
+            self.full_attn_backend.init_forward_metadata(forward_batch)
+        if linear_metadata is not None:
+            self.linear_attn_backend.refresh_prefill_graph_metadata(
+                linear_metadata, forward_batch
+            )
+        elif not forward_batch.forward_mode.is_draft_extend_v2():
+            self.linear_attn_backend.init_forward_metadata(forward_batch)
+
+    def captures_prefill_attention(self, layer, q, forward_batch, **kwargs) -> bool:
+        """Delegate the full-attention layer's capture decision to its backend.
+
+        ``RadixAttention`` consults this on the backend returned by
+        ``get_attn_backend()``, which is this wrapper for a hybrid model. Without
+        the delegation the base implementation (False) would keep every
+        full-attention layer at its eager break, so the flash-attn prefill launch
+        would never be recorded.
+        """
+
+        if not self._is_full_attn(layer):
+            return False
+        return self.full_attn_backend.captures_prefill_attention(
+            layer, q, forward_batch, **kwargs
+        )
 
     def update_mamba_state_after_mtp_verify(
         self,

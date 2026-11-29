@@ -157,7 +157,11 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 f"({forward_batch.extend_seq_lens_cpu} vs "
                 f"{meta.max_seqs} seqs / {meta.num_tokens} tokens)"
             )
-        self.init_forward_metadata(forward_batch)
+        self._prefill_graph_binding = True
+        try:
+            self.init_forward_metadata(forward_batch)
+        finally:
+            self._prefill_graph_binding = False
         # Fold this batch's tracking plan into the fixed-length tables (rows the
         # batch does not use become no-ops writing the reserved padding row).
         live = self.forward_metadata
@@ -272,14 +276,19 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 # The GDN body reads these addresses from the graph, so they must
                 # be the static buffers, never per-forward tensors.
                 meta = self.prefill_graph_metadata
-                meta.fill(
-                    extend_seq_lens=list(forward_batch.extend_seq_lens_cpu),
-                    cache_indices=cache_indices,
-                    extend_prefix_lens=forward_batch.extend_prefix_lens,
-                )
-                self.fla_cu_seqlens = meta.cu_seqlens
-                self.fla_chunk_indices = meta.chunk_indices
-                return
+                if meta.can_fit(list(forward_batch.extend_seq_lens_cpu)):
+                    meta.fill(
+                        extend_seq_lens=list(forward_batch.extend_seq_lens_cpu),
+                        cache_indices=cache_indices,
+                        extend_prefix_lens=forward_batch.extend_prefix_lens,
+                    )
+                    self.fla_cu_seqlens = meta.cu_seqlens
+                    self.fla_chunk_indices = meta.chunk_indices
+                    return
+                # A batch outside this bucket must never run on its tables. The
+                # eager entry clears the binding, so this only fires when a caller
+                # bypassed it: fall back to the per-forward tables below.
+                self.prefill_graph_metadata = None
             query_start_loc = self.forward_metadata.query_start_loc
             host_cu_seqlens = self._host_cu_seqlens(forward_batch, query_start_loc)
             chunk_indices = _canonical_chunk_indices(host_cu_seqlens, 64)
@@ -310,6 +319,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
+        self._release_prefill_graph_binding()
         if forward_batch.forward_mode.is_draft_extend_v2():
             return
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
@@ -322,7 +332,20 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = True
 
+    def _release_prefill_graph_binding(self) -> None:
+        """An eager forward never runs on a captured bucket's tables.
+
+        ``init_prefill_graph_metadata`` / ``refresh_prefill_graph_metadata`` bind a
+        bucket (and call ``init_forward_metadata`` themselves through
+        ``_bind_prefill_graph_metadata``); every other entry point is an eager
+        forward, which may have any shape and must rebuild per-forward metadata.
+        """
+
+        if not getattr(self, "_prefill_graph_binding", False):
+            self.prefill_graph_metadata = None
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
+        self._release_prefill_graph_binding()
         if forward_batch.forward_mode.is_draft_extend_v2():
             return
         super().init_forward_metadata(forward_batch)
