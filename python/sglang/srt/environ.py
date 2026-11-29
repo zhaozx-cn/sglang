@@ -1343,7 +1343,7 @@ class Envs:
     # Longest sequence whose prefill attention is recorded inside the prefill
     # graph; longer batches replay eagerly. Bounds the captured block table and
     # the scheduling buffers the graph reads by address.
-    SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH_MAX_SEQ_LEN = EnvInt(1536)
+    SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH_MAX_SEQ_LEN = EnvInt(3072)
     # Request slots per captured flash_attn prefill graph; a batch with more
     # requests runs eager prefill. Bounds the padded request-axis tables.
     SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH_MAX_REQS = EnvInt(128)
