@@ -613,58 +613,63 @@ class AscendAttnBackend(AttentionBackend):
         # plain bf16 GQA shapes the operator covers on Ascend 950.
         self.use_flash_attn_prefill_graph = False
         self._flash_attn_replay_sp = False
-        if self.use_flash_attn_prefill and self._flash_attn_graph_supported(
-            model_runner
-        ):
-            self.use_flash_attn_prefill_graph = True
-            self.use_captured_forward_metadata_for_breakable_cuda_graph = True
-            self.prefill_cuda_graph_max_batch_size = min(
-                self.req_to_token_pool.size,
-                int(envs.SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH_MAX_REQS.get()),
-            )
-            self.prefill_cuda_graph_default_max_seq_len = int(
-                envs.SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH_MAX_SEQ_LEN.get()
-            )
-            # The captured block table is sized by the fixed context limit, so
-            # --cuda-graph-prefill-max-context is meaningful here too.
-            self.supports_prefill_cuda_graph_max_context_size = True
-            logger.info(
-                "Ascend prefill attention is recorded into the prefill graph: "
-                "max %d request(s), sequences up to %d tokens; longer/larger "
-                "batches replay eagerly.",
-                self.prefill_cuda_graph_max_batch_size,
-                self.prefill_cuda_graph_default_max_seq_len,
-            )
+        if self.use_flash_attn_prefill:
+            blocker = self._flash_attn_graph_blocker(model_runner)
+            if blocker is None:
+                self.use_flash_attn_prefill_graph = True
+                self.use_captured_forward_metadata_for_breakable_cuda_graph = True
+                self.prefill_cuda_graph_max_batch_size = min(
+                    self.req_to_token_pool.size,
+                    int(envs.SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH_MAX_REQS.get()),
+                )
+                self.prefill_cuda_graph_default_max_seq_len = int(
+                    envs.SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH_MAX_SEQ_LEN.get()
+                )
+                # The captured block table is sized by the fixed context limit, so
+                # --cuda-graph-prefill-max-context is meaningful here too.
+                self.supports_prefill_cuda_graph_max_context_size = True
+                logger.info(
+                    "Ascend prefill attention is recorded into the prefill graph: "
+                    "max %d request(s), sequences up to %d tokens; longer/larger "
+                    "batches replay eagerly.",
+                    self.prefill_cuda_graph_max_batch_size,
+                    self.prefill_cuda_graph_default_max_seq_len,
+                )
+            else:
+                logger.info(
+                    "Ascend prefill attention keeps the eager break: %s", blocker
+                )
+
+    def _flash_attn_graph_blocker(self, model_runner: ModelRunner) -> Optional[str]:
+        """Why the prefill attention cannot be recorded here, or None if it can."""
+        if not envs.SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH.get():
+            return "SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH=0"
+        if not check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
+            return "the prefill graph backend is not breakable"
+        if self.use_mla or self.use_dsa:
+            return "MLA/DSA attention keeps its own prefill path"
+        if self.is_draft_worker or self.is_dllm_model:
+            return "draft worker / dLLM"
+        if self.use_quant_flash_attn:
+            return "the MXFP8 QFA KV layout owns prefill attention"
+        if self.attn_cp_size > 1 or self.dcp_size > 1:
+            return "attention CP/DCP is enabled"
+        # Hybrid linear-attention models record the full-attention layers here
+        # and the linear layers in their own backend; AscendHybridLinearAttnBackend
+        # unions the two providers and delegates captures_prefill_attention to
+        # this backend for the full-attention layers. Layers that cannot be
+        # recorded (SWA, alibi, ...) keep their eager break per layer.
+        if getattr(self, "use_alibi", False) or getattr(self, "use_native_sdpa", False):
+            return "alibi / native SDPA is pinned"
+        if self.model_dtype is not torch.bfloat16:
+            return "the model dtype is not bf16"
+        if self.kv_cache_dtype is not torch.bfloat16:
+            return "the KV cache dtype is not bf16"
+        return None
 
     def _flash_attn_graph_supported(self, model_runner: ModelRunner) -> bool:
         """Whether the prefill attention can be recorded into the graph."""
-        if not envs.SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH.get():
-            return False
-        if not check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
-            return False
-        if self.use_mla or self.use_dsa:
-            return False
-        if self.is_draft_worker or self.is_dllm_model:
-            return False
-        if self.use_quant_flash_attn:
-            return False
-        if self.attn_cp_size > 1 or self.dcp_size > 1:
-            return False
-        # Hybrid SWA / linear-attention layers keep their own captured-metadata
-        # backend; the full-attention side must not claim the wrapper's contract.
-        if self.is_hybrid_swa or getattr(model_runner, "linear_attn_backends", None):
-            return False
-        from sglang.srt.configs.hybrid_arch import mambaish_config
-
-        if mambaish_config(model_runner.model_config) is not None:
-            return False
-        if getattr(self, "use_alibi", False) or getattr(self, "use_native_sdpa", False):
-            return False
-        if self.model_dtype is not torch.bfloat16:
-            return False
-        if self.kv_cache_dtype is not torch.bfloat16:
-            return False
-        return True
+        return self._flash_attn_graph_blocker(model_runner) is None
 
     def _flash_attn_graph_seq_len(self) -> int:
         """Effective replayed context limit (CLI override or backend default)."""
