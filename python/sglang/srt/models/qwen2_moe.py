@@ -925,6 +925,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         defer_finalize: bool = False,
         router_logits: Optional[torch.Tensor] = None,
     ):
+        # A graph break inside the shared-expert branch can resume the caller
+        # with hidden_states packaged as a one-element list.
+        while isinstance(hidden_states, (list, tuple)):
+            if not hidden_states:
+                raise TypeError(
+                    "router experts received an empty hidden_states list"
+                )
+            hidden_states = hidden_states[0]
         if _use_aiter and self.enable_shared_expert_fusion and not defer_finalize:
             topk_output = _smallm_router_topk_output(self, hidden_states)
             if topk_output is not None:

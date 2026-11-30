@@ -19,6 +19,22 @@ from sglang.srt.model_executor.runner_utils.pool import graph_pool_replay_scope
 from sglang.srt.utils.log_utils import print_warning_once
 
 
+def _unwrap_single_tensor(value):
+    """Return a lone tensor from a graph-output list/tuple.
+
+    A piece that originally produced one tensor may come back as ``(t,)`` or
+    ``[t]`` after the npugraph_ex tuple wrapper. The Dynamo resume frame and
+    eager consumers expect the tensor itself.
+    """
+    while (
+        isinstance(value, (list, tuple))
+        and len(value) == 1
+        and isinstance(value[0], torch.Tensor)
+    ):
+        value = value[0]
+    return value
+
+
 class NPUPiecewiseBackend(CUDAPiecewiseBackend):
     @staticmethod
     def _rebind_live_inputs(entry, args) -> bool:
@@ -165,7 +181,7 @@ class NPUPiecewiseBackend(CUDAPiecewiseBackend):
                     auto_dispatch_capture=True,
                 ):
                     # `output` is managed by pytorch's cudagraph pool
-                    output = entry.runnable(*args)
+                    output = _unwrap_single_tensor(entry.runnable(*args))
                     if self.is_last_graph:
                         # by converting it to weak ref,
                         # the original `output` will immediately be released
