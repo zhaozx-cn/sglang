@@ -17,13 +17,16 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
+@torch.compiler.disable
 def _single_tensor(value):
-    """Unwrap a one-element graph-output list/tuple around a tensor."""
-    while (
-        isinstance(value, (list, tuple))
-        and len(value) == 1
-        and isinstance(value[0], torch.Tensor)
-    ):
+    """Unwrap nested graph-output containers around a tensor.
+
+    Depending on the torch_npu op schema and the Dynamo resume boundary, an op
+    that logically returns one tensor can surface as ``[t]``, ``[[t]]`` or a
+    longer list whose leading element is the tensor. Take the leading leaf;
+    the top-k branches never return a tuple of independent tensors here.
+    """
+    while isinstance(value, (list, tuple)) and value:
         value = value[0]
     return value
 
@@ -73,13 +76,19 @@ def fused_topk_npu(
         topk_ids = _single_tensor(topk_ids)
 
         if renormalize:
-            from sgl_kernel_npu.operators.norm import l1_norm
-
-            topk_weights = l1_norm(
+            # Keep this in torch: sgl_kernel_npu's Triton l1_norm JIT is traced
+            # by Dynamo here and its binder rejects the graph-output container
+            # under piecewise compilation. The weight tensor is tiny, so the
+            # torch reduction is negligible.
+            topk_weights = (
                 topk_weights
                 if topk_config.num_shared_topk_slots == 0
                 else topk_weights[:, :-1]
             )
+            topk_weights = topk_weights.to(torch.float32)
+            topk_weights = topk_weights / topk_weights.sum(
+                dim=-1, keepdim=True
+            ).clamp_min(1e-20)
         topk_weights = topk_weights.to(torch.float32)
 
     # Support grouped top-k or correction bias or sigmoid or routed_scaling_factor
