@@ -37,6 +37,10 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+    maybe_break_for_prefill_piecewise,
+)
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     get_prefill_raw_num_tokens,
@@ -149,11 +153,14 @@ class RadixAttention(nn.Module):
                 v = v.view(-1, self.tp_v_head_num, self.v_head_dim)
         breakable_cg = is_in_breakable_cuda_graph()
         full_cg = is_in_full_prefill_graph()
+        tc_piecewise = is_in_tc_piecewise_cuda_graph()
         use_eager_attention = (
             self.use_prefill_attention_wrapper
-            and is_in_prefill_graph_scope()
             and forward_batch.forward_mode.is_extend()
-            and (breakable_cg or full_cg)
+            and (
+                (is_in_prefill_graph_scope() and (breakable_cg or full_cg))
+                or tc_piecewise
+            )
         )
         if use_eager_attention:
             # `head_cls` identifies DASH: its 2D router inputs return one
@@ -172,6 +179,9 @@ class RadixAttention(nn.Module):
                 if return_lse
                 else None
             )
+            # `_eager_attention` is torch.compiler.disable'd, so Dynamo breaks
+            # here; the buffers above were allocated in the preceding compiled
+            # region and stay at graph-pool addresses for the next piece.
             self._eager_attention(
                 q,
                 k,
@@ -188,6 +198,10 @@ class RadixAttention(nn.Module):
             if return_lse:
                 return output.view(-1, self.tp_q_head_num, self.v_head_dim), lse
             return output
+        if tc_piecewise:
+            # The wrapper is disabled for a few model overrides; keep their
+            # attention eager at the cost of not preallocating its output.
+            maybe_break_for_prefill_piecewise()
         real_num_tokens = padded_extend_real_tokens(q.shape[0], forward_batch)
         if real_num_tokens is not None:
             return _attention_on_real_rows(
@@ -206,6 +220,7 @@ class RadixAttention(nn.Module):
         )
 
     @eager_on_graph
+    @torch.compiler.disable
     def _eager_attention(
         self,
         q,

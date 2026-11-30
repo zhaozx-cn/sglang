@@ -165,7 +165,9 @@ class TcPiecewiseCudaGraphBackend(BaseGraphBackend):
         compiler = self._compile_config.compiler
         with enable_tc_piecewise_cuda_graph():
             try:
-                if compiler != "eager":
+                # BaseFusedOp compile mode is a CUDA/ROCm contract. npugraph_ex
+                # is an FX optimizer, not a fused-op mode.
+                if compiler == "inductor":
                     _toggle_fused_ops(inner_model, reverse=False, num_tokens=16)
 
                 cuda_graph_runner._run_dummy_forward(

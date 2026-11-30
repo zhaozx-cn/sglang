@@ -27,6 +27,10 @@ from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import 
     eager_on_graph,
     is_in_breakable_cuda_graph,
 )
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+    maybe_break_for_prefill_piecewise,
+)
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
     is_in_full_prefill_graph,
@@ -94,8 +98,9 @@ class RadixLinearAttention(nn.Module):
         b: torch.Tensor,
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
+        tc_piecewise = is_in_tc_piecewise_cuda_graph()
         if (
-            is_in_prefill_graph_scope()
+            (is_in_prefill_graph_scope() or tc_piecewise)
             and is_extend
             and (
                 is_in_full_prefill_graph()
@@ -103,6 +108,7 @@ class RadixLinearAttention(nn.Module):
                     is_in_breakable_cuda_graph()
                     and forward_batch.forward_mode.is_extend_without_speculative()
                 )
+                or tc_piecewise
             )
         ):
             # Output shape from linear attention: (1, seq_len, num_v_heads, head_v_dim)
@@ -117,8 +123,14 @@ class RadixLinearAttention(nn.Module):
                     mixed_qkv, a, b, output, self, forward_batch
                 )
             else:
+                # `_eager_linear_attention` is torch.compiler.disable'd, so
+                # Dynamo breaks after the output allocation above. The next
+                # captured piece reads that graph-pool storage.
                 self._eager_linear_attention(mixed_qkv, a, b, output)
             return output
+
+        if tc_piecewise:
+            maybe_break_for_prefill_piecewise()
 
         # Target verify rebuilds query_start_loc from the physical padded input,
         # unlike ordinary extend where it retains the logical sequence ends.
@@ -157,6 +169,7 @@ class RadixLinearAttention(nn.Module):
         )
 
     @eager_on_graph
+    @torch.compiler.disable
     def _eager_linear_attention(self, mixed_qkv, a, b, output):
         forward_batch = get_forward_batch()
         _linear_attention_with_output_impl(mixed_qkv, a, b, output, self, forward_batch)

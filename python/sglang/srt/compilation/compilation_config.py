@@ -26,6 +26,9 @@ class CompilationConfig:
     ):
         self.traced_files = set()
         self.capture_sizes = capture_sizes
+        # Shapes that the FX compiler must specialize for. Empty means one
+        # dynamic-shape compile; npugraph_ex fills this per capture bucket.
+        self.compile_sizes = []
         self.compiler = compiler
         self.enable_debug_mode = enable_debug_mode
         self.split_ops = []

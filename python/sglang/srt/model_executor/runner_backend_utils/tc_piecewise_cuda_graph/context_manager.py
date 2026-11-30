@@ -26,6 +26,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, List, Optional
 
+import torch
+
 from sglang.srt.model_executor.cuda_graph_config import Backend
 from sglang.srt.model_executor.runner_backend_utils import (
     PREFILL_CUDA_GRAPH_CAPTURE_FAILED_MSG,
@@ -43,6 +45,23 @@ _in_tc_piecewise_cuda_graph = False
 def is_in_tc_piecewise_cuda_graph() -> bool:
     """True while inside tc_piecewise CUDA graph capture/replay."""
     return _in_tc_piecewise_cuda_graph
+
+
+def maybe_break_for_prefill_piecewise() -> None:
+    """Split the model at attention under tc_piecewise.
+
+    vLLM-ascend does this by registering attention as an op in
+    ``splitting_ops``. SGLang's attention is plain Python that reads the live
+    ``ForwardBatch``, so a Dynamo graph break is the equivalent boundary: the
+    surrounding tensor regions compile/capture, while attention runs eagerly
+    at replay.
+
+    The tc flag is false during the NPU decode compile, so that path keeps
+    compiling the whole forward.
+    """
+
+    if torch.compiler.is_compiling() and _in_tc_piecewise_cuda_graph:
+        torch._dynamo.graph_break()
 
 
 @contextmanager

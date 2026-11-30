@@ -2,6 +2,7 @@
 
 Public API:
   - is_in_tc_piecewise_cuda_graph() — true while inside any piecewise capture.
+  - maybe_break_for_prefill_piecewise() — Dynamo graph break at attention.
   - enable_tc_piecewise_cuda_graph() — context manager that toggles the flag.
   - TcPiecewiseForwardContext + set_tc_piecewise_forward_context + get_tc_piecewise_forward_context.
   - TCPCG_FAILURE_HINT — backend-switch suggestion plugged into
@@ -18,5 +19,6 @@ from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph.cont
     enable_tc_piecewise_cuda_graph,
     get_tc_piecewise_forward_context,
     is_in_tc_piecewise_cuda_graph,
+    maybe_break_for_prefill_piecewise,
     set_tc_piecewise_forward_context,
 )

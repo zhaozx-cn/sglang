@@ -144,9 +144,16 @@ def resolve_prefill_backend(
     enable_memory_saver = get_exec().features.enable_memory_saver
 
     if model_runner.device == "npu":
+        if backend_name == Backend.TC_PIECEWISE:
+            from sglang.srt.hardware_backend.npu.graph_runner.piecewise_npu_graph_backend import (
+                PiecewiseNPUGraphBackend,
+            )
+
+            return PiecewiseNPUGraphBackend(cuda_graph_runner)
         if backend_name != Backend.BREAKABLE:
             raise ValueError(
-                f"NPU prefill graph only supports 'breakable', got '{backend_name}'"
+                "NPU prefill graph only supports 'breakable' or "
+                f"'tc_piecewise', got '{backend_name}'"
             )
         from sglang.srt.hardware_backend.npu.graph_runner.breakable_npu_graph_backend import (
             BreakableNPUGraphBackend,

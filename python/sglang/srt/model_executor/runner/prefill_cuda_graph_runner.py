@@ -659,7 +659,13 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     else "auto from chunked_prefill_size"
                 ),
             )
-        if _is_full_or_bcg_backend(self.backend):
+        if (
+            _is_full_or_bcg_backend(self.backend)
+            or self.prefill_backend_name == Backend.TC_PIECEWISE
+        ):
+            # tc_piecewise compiles/captures several subgraphs, so every tensor
+            # they read must keep its capture-time address too. The eager
+            # attention breaks still read the live ForwardBatch.
             with torch.device(self.device):
                 self._prefill_static_buffers = {
                     name: torch.zeros((self.max_bs,), dtype=torch.int64)

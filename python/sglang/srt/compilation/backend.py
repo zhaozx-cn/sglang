@@ -37,6 +37,10 @@ def make_compiler(config: CompilationConfig):
         return EagerAdapter()
     elif config.compiler == "inductor":
         return InductorAdaptor()
+    elif config.compiler == "npugraph_ex":
+        from sglang.srt.compilation.npu_compiler import NPUGraphExAdaptor
+
+        return NPUGraphExAdaptor()
     else:
         raise ValueError(f"Unknown compiler: {config.compiler}")
 
