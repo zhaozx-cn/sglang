@@ -361,6 +361,13 @@ if _is_npu:
     )
 
 
+def _unwrap_single_attention_tensor(value):
+    """Dynamo may return a disabled call's single tensor as ``[tensor]``."""
+    if isinstance(value, (list, tuple)) and len(value) == 1:
+        return value[0]
+    return value
+
+
 class Qwen3_5GatedDeltaNet(nn.Module):
     def __init__(
         self,
@@ -1169,11 +1176,13 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
 
-        attn_result = self.attn(
-            forward_batch,
-            mixed_qkv=mixed_qkv,
-            a=a,
-            b=b,
+        attn_result = _unwrap_single_attention_tensor(
+            self.attn(
+                forward_batch,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+            )
         )
         if use_fused_proj_conv:
             if not isinstance(attn_result, tuple) or len(attn_result) != 2:
@@ -1324,9 +1333,11 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         # fused AR+quant hands down a (fp8, scale) / (bf16, fp8, scale) tuple
         hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
         if not forward_batch.forward_mode.is_idle() and hs.shape[0] > 0:
-            hidden_states = self.linear_attn(
-                hidden_states,
-                forward_batch,
+            hidden_states = _unwrap_single_attention_tensor(
+                self.linear_attn(
+                    hidden_states,
+                    forward_batch,
+                )
             )
 
         # Fully Connected
@@ -1747,7 +1758,9 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             forward_batch=forward_batch,
         )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+        attn_output = _unwrap_single_attention_tensor(
+            self.attn(q, k, v, forward_batch)
+        )
 
         if self.attn_output_gate:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
@@ -1778,10 +1791,12 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         # fused AR+quant hands down a (fp8, scale) / (bf16, fp8, scale) tuple
         hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
         if not forward_batch.forward_mode.is_idle() and hs.shape[0] > 0:
-            hidden_states = self.self_attention(
-                positions=positions,
-                hidden_states=hidden_states,
-                forward_batch=forward_batch,
+            hidden_states = _unwrap_single_attention_tensor(
+                self.self_attention(
+                    positions=positions,
+                    hidden_states=hidden_states,
+                    forward_batch=forward_batch,
+                )
             )
 
         # Fully Connected
@@ -2072,13 +2087,15 @@ class Qwen3_5ForCausalLM(nn.Module):
             with get_global_expert_distribution_recorder().with_current_layer(
                 layer_idx
             ):
-                hidden_states = layer(
-                    positions=positions,
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
-                    captured_last_layer_outputs=aux_hidden_states
-                    if getattr(layer, "_is_layer_to_capture", False)
-                    else None,
+                hidden_states = _unwrap_single_attention_tensor(
+                    layer(
+                        positions=positions,
+                        hidden_states=hidden_states,
+                        forward_batch=forward_batch,
+                        captured_last_layer_outputs=aux_hidden_states
+                        if getattr(layer, "_is_layer_to_capture", False)
+                        else None,
+                    )
                 )
 
             # Process deepstack embeddings if provided
