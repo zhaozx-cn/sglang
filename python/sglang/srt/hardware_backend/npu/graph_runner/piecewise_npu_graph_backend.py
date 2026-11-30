@@ -65,6 +65,16 @@ class PiecewiseNPUGraphBackend(TcPiecewiseCudaGraphBackend):
                 "NPU tc_piecewise prefill graph requires CP/DCP=1; "
                 "use --cuda-graph-backend-prefill=breakable or disabled."
             )
+        if parallel.pp_size != 1:
+            raise ValueError(
+                "NPU tc_piecewise prefill graph does not support pipeline "
+                "parallelism; use --cuda-graph-backend-prefill=breakable or disabled."
+            )
+        if parallel.attn_dp_enabled:
+            raise ValueError(
+                "NPU tc_piecewise prefill graph does not support DP attention; "
+                "use --cuda-graph-backend-prefill=breakable or disabled."
+            )
         if model_runner.is_draft_worker:
             raise ValueError(
                 "NPU tc_piecewise prefill graph does not support draft workers"

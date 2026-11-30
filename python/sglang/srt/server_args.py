@@ -361,6 +361,10 @@ class ServerArgs:
         "Cosmos3ForConditionalGeneration",
         "Cosmos3EdgeForConditionalGeneration",
         "Gemma4ForConditionalGeneration",
+        # Qwen3.5-VL builds its language model without a vision tower under
+        # this mode; the text-only forward path is already implemented.
+        "Qwen3_5ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
     )
 
     # The attention-backend allow-list is enforced via
