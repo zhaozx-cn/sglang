@@ -15,7 +15,6 @@
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
 import logging
-from collections.abc import Sequence
 from functools import lru_cache
 from typing import Iterable, Optional, Set, Tuple, Union
 
@@ -362,14 +361,20 @@ if _is_npu:
     )
 
 
+@torch.compiler.disable
 def _unwrap_single_attention_tensor(value):
     """Unwrap Dynamo's graph-output containers around a single tensor.
 
-    The container can be a list, tuple or ``torch.fx.immutable_list``.
+    The container can be a list, tuple or ``torch.fx.immutable_list``. Marking
+    this eager is deliberate: a trace-time ``isinstance`` check sees the
+    FakeTensor, while the list wrapper only appears when the resume function
+    runs, so the check must execute outside Dynamo too.
     """
     while (
-        isinstance(value, Sequence)
-        and not isinstance(value, (str, bytes, torch.Tensor))
+        not isinstance(value, torch.Tensor)
+        and not isinstance(value, (str, bytes))
+        and hasattr(value, "__getitem__")
+        and hasattr(value, "__len__")
         and len(value) > 0
     ):
         value = value[0]
