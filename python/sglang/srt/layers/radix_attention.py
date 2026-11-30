@@ -61,6 +61,18 @@ class AttentionType(Enum):
     ENCODER_ONLY = "encoder_only"
 
 
+def _single_attention_output(output):
+    """Normalize a graph-break output packaged as a one-element list."""
+    if isinstance(output, (list, tuple)):
+        if len(output) != 1:
+            raise TypeError(
+                "attention expected one output tensor, got "
+                f"{len(output)} values"
+            )
+        return output[0]
+    return output
+
+
 class RadixAttention(nn.Module):
     def __init__(
         self,
@@ -182,6 +194,7 @@ class RadixAttention(nn.Module):
             # `_eager_attention` is torch.compiler.disable'd, so Dynamo breaks
             # here; the buffers above were allocated in the preceding compiled
             # region and stay at graph-pool addresses for the next piece.
+            output = _single_attention_output(output)
             self._eager_attention(
                 q,
                 k,
@@ -234,6 +247,7 @@ class RadixAttention(nn.Module):
         **kwargs,
     ) -> None:
         """Run real tokens, retaining padded outputs for the next graph segment."""
+        output = _single_attention_output(output)
         forward_batch = get_forward_batch()
         n = forward_batch.global_num_token_non_padded_cpu
         kv_n = n if key_value_num_tokens is None else key_value_num_tokens

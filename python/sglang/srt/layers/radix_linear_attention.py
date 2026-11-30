@@ -41,6 +41,23 @@ if TYPE_CHECKING:
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 
 
+def _single_attention_output(output):
+    """Normalize a graph-break output that arrived as a one-element list.
+
+    Dynamo may package a single captured tensor as ``[tensor]`` when the
+    resume function is rebuilt from graph outputs; the eager attention body
+    still expects the tensor itself.
+    """
+    if isinstance(output, (list, tuple)):
+        if len(output) != 1:
+            raise TypeError(
+                "linear attention expected one output tensor, got "
+                f"{len(output)} values"
+            )
+        return output[0]
+    return output
+
+
 class RadixLinearAttention(nn.Module):
     """
     The Linear Attention Layer Implementation.
@@ -126,6 +143,7 @@ class RadixLinearAttention(nn.Module):
                 # `_eager_linear_attention` is torch.compiler.disable'd, so
                 # Dynamo breaks after the output allocation above. The next
                 # captured piece reads that graph-pool storage.
+                output = _single_attention_output(output)
                 self._eager_linear_attention(mixed_qkv, a, b, output)
             return output
 
@@ -172,6 +190,7 @@ class RadixLinearAttention(nn.Module):
     @torch.compiler.disable
     def _eager_linear_attention(self, mixed_qkv, a, b, output):
         forward_batch = get_forward_batch()
+        output = _single_attention_output(output)
         _linear_attention_with_output_impl(mixed_qkv, a, b, output, self, forward_batch)
 
 
