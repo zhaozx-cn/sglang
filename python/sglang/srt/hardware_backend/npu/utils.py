@@ -245,6 +245,30 @@ def set_default_server_args(args: "ServerArgs"):
             )
 
 
+_TRANSFER_TO_NPU_SEED_RULE_NAMES = (
+    "torch.cuda.manual_seed",
+    "torch.cuda.manual_seed_all",
+    "torch.cuda.random.manual_seed",
+    "torch.cuda.random.manual_seed_all",
+)
+
+
+def _drop_transfer_to_npu_seed_rule_duplicates(trace_rules) -> None:
+    """Remove the torch.cuda seed rules that collide after transfer_to_npu.
+
+    transfer_to_npu aliases ``torch.cuda.manual_seed[_all]`` to the torch_npu
+    in-graph functions. Dynamo's rule table already marks the torch.cuda names
+    as skipped, so the same function object would be registered under both an
+    in-graph rule and a skip rule; Dynamo rejects that map and model imports
+    fail. Keep torch_npu's in-graph rule and drop the stale skip entries.
+    """
+    rule_map = getattr(trace_rules, "manual_torch_name_rule_map", None)
+    if rule_map is None:
+        return
+    for name in _TRANSFER_TO_NPU_SEED_RULE_NAMES:
+        rule_map.pop(name, None)
+
+
 @_call_once
 def init_npu_backend():
     """
@@ -275,7 +299,14 @@ def init_npu_backend():
     # These imports lead to unpredictable behavior in diffusion models
     # and a significant reduction in performance.
     if "sglang.multimodal_gen" not in sys.modules:
+        # Build Dynamo's rule table before transfer_to_npu rewrites the
+        # torch.cuda aliases; then remove the stale skip rules that would
+        # otherwise collide with torch_npu's in-graph seed functions.
+        from torch._dynamo import trace_rules
+
         from torch_npu.contrib import transfer_to_npu  # noqa: F401
+
+        _drop_transfer_to_npu_seed_rule_duplicates(trace_rules)
 
         # Re-mock torch.cuda.is_available cuz transfer_to_npu mocks it True
         torch.cuda.is_available = lambda: False
