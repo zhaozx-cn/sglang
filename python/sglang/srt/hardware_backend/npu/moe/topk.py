@@ -17,6 +17,17 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.topk import TopKConfig, TopKOutput
 
 
+def _single_tensor(value):
+    """Unwrap a one-element graph-output list/tuple around a tensor."""
+    while (
+        isinstance(value, (list, tuple))
+        and len(value) == 1
+        and isinstance(value[0], torch.Tensor)
+    ):
+        value = value[0]
+    return value
+
+
 def fused_topk_npu(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
@@ -48,6 +59,8 @@ def fused_topk_npu(
             norm_type=2,
             routed_scaling_factor=float(routed_scaling_factor),
         )
+        topk_weights = _single_tensor(topk_weights)
+        topk_ids = _single_tensor(topk_ids)
         topk_weights = topk_weights.to(torch.float32)
 
     # Fast path: simple top-k without grouped routing and bias
@@ -56,6 +69,8 @@ def fused_topk_npu(
             router_logits,
             k=topk_config.top_k,
         )
+        topk_weights = _single_tensor(topk_weights)
+        topk_ids = _single_tensor(topk_ids)
 
         if renormalize:
             from sgl_kernel_npu.operators.norm import l1_norm
@@ -96,6 +111,8 @@ def fused_topk_npu(
             ),
             eps=float(1e-20),
         )
+        topk_weights = _single_tensor(topk_weights)
+        topk_ids = _single_tensor(topk_ids)
         topk_weights = topk_weights.to(torch.float32)
 
     # torch native is not yet supported num_token_non_padded
