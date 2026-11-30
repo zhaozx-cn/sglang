@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from contextlib import ExitStack
 from typing import Any, Callable
 from unittest.mock import patch
@@ -26,9 +27,11 @@ def _unwrap_single_tensor(value):
     ``[t]`` after the npugraph_ex tuple wrapper. The Dynamo resume frame and
     eager consumers expect the tensor itself.
     """
+    # torch.fx's immutable_list is a Sequence but not a list/tuple subclass.
     while (
-        isinstance(value, (list, tuple))
-        and len(value) == 1
+        isinstance(value, Sequence)
+        and not isinstance(value, (str, bytes, torch.Tensor))
+        and len(value) > 0
         and isinstance(value[0], torch.Tensor)
     ):
         value = value[0]

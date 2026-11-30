@@ -19,6 +19,7 @@
 """Inference-only Qwen2MoE model compatible with HuggingFace weights."""
 
 import logging
+from collections.abc import Sequence
 from contextlib import nullcontext
 from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 
@@ -575,11 +576,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ):
         # A Dynamo resume boundary can hand hidden_states back as nested
         # graph-output containers; the leading leaf is the activation block.
-        while isinstance(hidden_states, (list, tuple)):
-            if not hidden_states:
-                raise TypeError(
-                    "shared expert received an empty hidden_states list"
-                )
+        while (
+            isinstance(hidden_states, Sequence)
+            and not isinstance(hidden_states, (str, bytes, torch.Tensor))
+            and len(hidden_states) > 0
+        ):
             hidden_states = hidden_states[0]
         shared_output = None
         if self.shared_expert is not None:
@@ -927,11 +928,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ):
         # A graph break inside the shared-expert branch can resume the caller
         # with hidden_states packaged as a one-element list.
-        while isinstance(hidden_states, (list, tuple)):
-            if not hidden_states:
-                raise TypeError(
-                    "router experts received an empty hidden_states list"
-                )
+        while (
+            isinstance(hidden_states, Sequence)
+            and not isinstance(hidden_states, (str, bytes, torch.Tensor))
+            and len(hidden_states) > 0
+        ):
             hidden_states = hidden_states[0]
         if _use_aiter and self.enable_shared_expert_fusion and not defer_finalize:
             topk_output = _smallm_router_topk_output(self, hidden_states)
@@ -1041,9 +1042,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ) -> torch.Tensor:
         # A Dynamo resume boundary can hand hidden_states back as nested
         # graph-output containers; the leading leaf is the activation block.
-        while isinstance(hidden_states, (list, tuple)):
-            if not hidden_states:
-                raise TypeError("MoE block received an empty hidden_states list")
+        while (
+            isinstance(hidden_states, Sequence)
+            and not isinstance(hidden_states, (str, bytes, torch.Tensor))
+            and len(hidden_states) > 0
+        ):
             hidden_states = hidden_states[0]
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)

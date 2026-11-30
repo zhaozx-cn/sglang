@@ -3,6 +3,7 @@
 # Adapted from https://github.com/vllm-project/vllm/blob/a6221a144af772fd1a68fe7e627935dc53e81738/vllm/model_executor/layers/fused_moe/layer.py
 
 import logging
+from collections.abc import Sequence
 from enum import Enum
 from functools import cached_property
 from typing import Dict, List, Optional, Tuple
@@ -1723,10 +1724,28 @@ class FusedMoE(torch.nn.Module):
                     hidden_states, topk_output, pre_quant_input=pre_quant_input
                 )
             if TopKOutputChecker.format_is_standard(topk_output):
+                topk_weights = topk_output.topk_weights
+                topk_ids = topk_output.topk_ids
+                # Dynamo can carry a single tensor as torch.fx.immutable_list
+                # (a Sequence, not a list/tuple subclass) across a break.
+                while (
+                    isinstance(topk_weights, Sequence)
+                    and not isinstance(
+                        topk_weights, (str, bytes, torch.Tensor)
+                    )
+                    and len(topk_weights) > 0
+                ):
+                    topk_weights = topk_weights[0]
+                while (
+                    isinstance(topk_ids, Sequence)
+                    and not isinstance(topk_ids, (str, bytes, torch.Tensor))
+                    and len(topk_ids) > 0
+                ):
+                    topk_ids = topk_ids[0]
                 return moe_forward_piecewise_cuda_graph_impl(
                     hidden_states,
-                    topk_output.topk_weights,
-                    topk_output.topk_ids,
+                    topk_weights,
+                    topk_ids,
                     topk_output.router_logits,
                     self.layer_id,
                 )

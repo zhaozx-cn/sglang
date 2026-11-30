@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -26,7 +27,13 @@ def _single_tensor(value):
     longer list whose leading element is the tensor. Take the leading leaf;
     the top-k branches never return a tuple of independent tensors here.
     """
-    while isinstance(value, (list, tuple)) and value:
+    # ``immutable_list`` is a Sequence but not a list/tuple subclass; checking
+    # only list/tuple silently leaves Dynamo's graph-output container in place.
+    while (
+        isinstance(value, Sequence)
+        and not isinstance(value, (str, bytes, torch.Tensor))
+        and len(value) > 0
+    ):
         value = value[0]
     return value
 

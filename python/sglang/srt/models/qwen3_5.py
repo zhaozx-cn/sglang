@@ -15,6 +15,7 @@
 """Inference-only Qwen3.5 model and Qwen3.5 MoE model compatible with HuggingFace weights."""
 
 import logging
+from collections.abc import Sequence
 from functools import lru_cache
 from typing import Iterable, Optional, Set, Tuple, Union
 
@@ -362,9 +363,16 @@ if _is_npu:
 
 
 def _unwrap_single_attention_tensor(value):
-    """Dynamo may return a disabled call's single tensor as ``[tensor]``."""
-    if isinstance(value, (list, tuple)) and len(value) == 1:
-        return value[0]
+    """Unwrap Dynamo's graph-output containers around a single tensor.
+
+    The container can be a list, tuple or ``torch.fx.immutable_list``.
+    """
+    while (
+        isinstance(value, Sequence)
+        and not isinstance(value, (str, bytes, torch.Tensor))
+        and len(value) > 0
+    ):
+        value = value[0]
     return value
 
 
