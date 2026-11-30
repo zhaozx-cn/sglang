@@ -39,12 +39,13 @@ def _get_float4_e2m1fn_x2_dtype():
 def _require_e8m0_dtype():
     """Resolve the e8m0 block-scale dtype, failing loudly if it is unavailable.
 
-    The grouped matmuls validate their scale-dtype arguments against torch_npu's
-    own dtype enum (``torch_npu.float8_e8m0fnu``, 293 on Ascend 950) and reject the torch
-    dtype object with "weight_scale_dtype only supports float8_e8m0fnu or None,
-    but the actual value is Float8_e8m0fnu" — hence torch_npu first, torch only
-    as a fallback. Dense ``npu_quant_matmul`` accepts either, which is why
-    ``_get_float8_e8m0fnu_dtype`` reads it off torch.
+    The grouped matmuls and recent dense ``npu_quant_matmul`` builds validate
+    their scale-dtype arguments against torch_npu's own dtype enum
+    (``torch_npu.float8_e8m0fnu``, 293 on Ascend 950). The torch dtype object
+    can be rejected with "weight_scale_dtype only supports float8_e8m0fnu or
+    None, but the actual value is Float8_e8m0fnu" — hence torch_npu first,
+    torch only as a fallback. ``_get_float8_e8m0fnu_dtype`` is still used for
+    tensor views, where a real torch dtype is required.
 
     The MXFP8 ops take the scale dtype explicitly; passing None silently changes
     how they interpret the scales, so a missing dtype must raise rather than
