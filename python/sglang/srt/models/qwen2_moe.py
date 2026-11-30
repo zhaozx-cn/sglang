@@ -1023,6 +1023,10 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
         defer_finalize: bool = False,
     ) -> torch.Tensor:
+        # A Dynamo resume boundary can hand a single hidden-state tensor back
+        # as ``[tensor]``; unwrap it before router/shared-expert projection.
+        if isinstance(hidden_states, (list, tuple)) and len(hidden_states) == 1:
+            hidden_states = hidden_states[0]
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         if defer_finalize and num_tokens == 0:

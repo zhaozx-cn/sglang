@@ -1341,8 +1341,12 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
             )
 
         # Fully Connected
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = _unwrap_single_attention_tensor(
+            self.attn_boundary.finish(hidden_states, forward_batch)
+        )
+        hidden_states = _unwrap_single_attention_tensor(
+            self.ffn_boundary.prepare(hidden_states, forward_batch)
+        )
 
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
@@ -1353,7 +1357,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 )
             else:
                 hidden_states = self.mlp(hidden_states)
-        return ffn_exit.finish(hidden_states)
+        return ffn_exit.finish(_unwrap_single_attention_tensor(hidden_states))
 
 
 def _refreshes_rope_cos_sin(
@@ -1800,8 +1804,12 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             )
 
         # Fully Connected
-        hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
-        hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        hidden_states = _unwrap_single_attention_tensor(
+            self.attn_boundary.finish(hidden_states, forward_batch)
+        )
+        hidden_states = _unwrap_single_attention_tensor(
+            self.ffn_boundary.prepare(hidden_states, forward_batch)
+        )
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
                 hidden_states = self.mlp(
@@ -1811,7 +1819,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 )
             else:
                 hidden_states = self.mlp(hidden_states)
-        return ffn_exit.finish(hidden_states)
+        return ffn_exit.finish(_unwrap_single_attention_tensor(hidden_states))
 
 
 ALL_DECODER_LAYER_TYPES = {
