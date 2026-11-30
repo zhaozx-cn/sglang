@@ -412,6 +412,13 @@ def npu_w8a8_mxfp8_linear(
     pair as ``input``/``input_scale`` so the Vector work runs on another stream.
     ``block_size`` is retained for the shared block-FP8 backend interface.
     """
+    # A Dynamo resume boundary can hand the activation back as a list of graph
+    # outputs; the leading leaf is the row block this linear consumes.
+    while isinstance(input, (list, tuple)):
+        if not input:
+            raise TypeError("npu_w8a8_mxfp8_linear received an empty input list")
+        input = input[0]
+
     if weight.dtype != torch.float8_e4m3fn:
         raise ValueError(
             f"npu_w8a8_mxfp8_linear expects float8_e4m3fn weights, got {weight.dtype}"

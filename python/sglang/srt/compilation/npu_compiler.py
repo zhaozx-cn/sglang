@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Optional
 
+import torch
 import torch.fx as fx
 
 from sglang.srt.compilation.compiler_interface import CompilerInterface
@@ -52,7 +53,25 @@ class NPUGraphExAdaptor(CompilerInterface):
             if graph_returns_tuple(graph):
                 compiled = backend(graph, example_inputs)
             else:
-                compiled = make_graph_return_tuple(graph, example_inputs, backend)
+                # npugraph_ex's compiler requires a tuple-returning graph. The
+                # wrapper must be unwrapped again for SGLang's single-output
+                # pieces, otherwise a tensor crosses the graph-break boundary
+                # as ``(tensor,)`` / ``[tensor]`` and reaches eager consumer
+                # code (e.g. GDN/MoE) with the wrong type.
+                tuple_compiled = make_graph_return_tuple(
+                    graph, example_inputs, backend
+                )
+
+                def compiled(*args, **kwargs):
+                    out = tuple_compiled(*args, **kwargs)
+                    if (
+                        isinstance(out, (tuple, list))
+                        and len(out) == 1
+                        and isinstance(out[0], torch.Tensor)
+                    ):
+                        return out[0]
+                    return out
+
             return compiled, None
         except Exception:
             # A single unsupported piece must not fail startup. The caller

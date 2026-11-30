@@ -573,6 +573,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     def _forward_shared_experts(
         self, hidden_states: torch.Tensor, apply_gate: bool = True
     ):
+        # A Dynamo resume boundary can hand hidden_states back as nested
+        # graph-output containers; the leading leaf is the activation block.
+        while isinstance(hidden_states, (list, tuple)):
+            if not hidden_states:
+                raise TypeError(
+                    "shared expert received an empty hidden_states list"
+                )
+            hidden_states = hidden_states[0]
         shared_output = None
         if self.shared_expert is not None:
             shared_output = self.shared_expert(hidden_states)
@@ -1023,9 +1031,11 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
         defer_finalize: bool = False,
     ) -> torch.Tensor:
-        # A Dynamo resume boundary can hand a single hidden-state tensor back
-        # as ``[tensor]``; unwrap it before router/shared-expert projection.
-        if isinstance(hidden_states, (list, tuple)) and len(hidden_states) == 1:
+        # A Dynamo resume boundary can hand hidden_states back as nested
+        # graph-output containers; the leading leaf is the activation block.
+        while isinstance(hidden_states, (list, tuple)):
+            if not hidden_states:
+                raise TypeError("MoE block received an empty hidden_states list")
             hidden_states = hidden_states[0]
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
