@@ -43,8 +43,13 @@ def _require_e8m0_dtype():
     own dtype enum (``torch_npu.float8_e8m0fnu``, 293 on Ascend 950) and reject the torch
     dtype object with "weight_scale_dtype only supports float8_e8m0fnu or None,
     but the actual value is Float8_e8m0fnu" — hence torch_npu first, torch only
-    as a fallback. Dense ``npu_quant_matmul`` accepts either, which is why
-    ``_get_float8_e8m0fnu_dtype`` reads it off torch.
+    as a fallback. Dense ``npu_quant_matmul`` accepts the torch dtype in eager
+    mode, but its Meta registration — reached under ``torch.compile`` /
+    npugraph_ex graph capture — only accepts the torch_npu enum (a native
+    ``torch.float8_e8m0fnu`` arrives there as ScalarType 44 and is rejected).
+    Dense callers that pass ``scale_dtype`` / ``pertoken_scale_dtype`` must
+    therefore use this helper too; ``_get_float8_e8m0fnu_dtype`` is only for
+    ``.view()`` and dtype comparisons.
 
     The MXFP8 ops take the scale dtype explicitly; passing None silently changes
     how they interpret the scales, so a missing dtype must raise rather than
@@ -65,7 +70,7 @@ def _require_e8m0_dtype():
             _E8M0_DTYPE = _get_float8_e8m0fnu_dtype()
         if _E8M0_DTYPE is None:
             raise RuntimeError(
-                "float8_e8m0fnu dtype not found — MXFP8 MoE requires Ascend 950 "
+                "float8_e8m0fnu dtype not found — MXFP8 requires Ascend 950 "
                 "with a torch_npu build exposing float8_e8m0fnu (torch_npu >= 2.9)."
             )
     return _E8M0_DTYPE
