@@ -272,6 +272,26 @@ class AttentionBackend(ABC):
     prefill_cuda_graph_default_max_seq_len: Optional[int] = None
     dllm_attention = None
 
+    def captures_prefill_attention(
+        self,
+        layer,
+        q,
+        forward_batch: ForwardBatch,
+        **kwargs,
+    ) -> bool:
+        """Whether this layer's prefill attention is recordable into the graph.
+
+        Only consulted inside the prefill graph scope, for extend batches of a
+        breakable/full graph. Returning True tells ``RadixAttention`` to skip
+        its eager attention break so the backend's launch is captured; the
+        backend then owns the captured-metadata contract
+        (``use_captured_forward_metadata_for_breakable_cuda_graph``) and must
+        keep every tensor the captured launch reads at a fixed address.
+
+        Default False keeps the eager attention break.
+        """
+        return False
+
     def get_decode_graph_variants(
         self, capture_forward_mode: ForwardMode, captured_req_width: int
     ) -> Optional[AttentionGraphVariants]:

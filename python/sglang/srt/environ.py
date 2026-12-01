@@ -1330,8 +1330,24 @@ class Envs:
     DEEP_NORMAL_MODE_USE_INT8_QUANT = EnvBool(False)
     SGLANG_ZBAL_LOCAL_MEM_SIZE = EnvInt(0)
     SGLANG_ZBAL_BOOTSTRAP_URL = EnvStr("")
-    # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for dsa models.
+    # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for
+    # models whose attention consumes device-resident sequence lengths only.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
+    # Select the ops-transformer flash_attn operator for causal paged prefill
+    # and plain decode. Unset keeps the default: enabled on Ascend 950 when
+    # prefill graphs are captured (or when ASCEND_USE_FA is set), otherwise the
+    # FIA path is used. Set to 1 to force it, 0 to force FIA.
+    SGLANG_NPU_USE_FLASH_ATTN = EnvBool(None)
+    # Record the flash_attn prefill launch into the breakable prefill graph.
+    # Set to 0 to keep the eager attention break for A/B or debugging.
+    SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH = EnvBool(True)
+    # Longest sequence whose prefill attention is recorded inside the prefill
+    # graph; longer batches replay eagerly. Bounds the captured block table and
+    # the scheduling buffers the graph reads by address.
+    SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH_MAX_SEQ_LEN = EnvInt(3072)
+    # Request slots per captured flash_attn prefill graph; a batch with more
+    # requests runs eager prefill. Bounds the padded request-axis tables.
+    SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH_MAX_REQS = EnvInt(128)
 
     # ===================================================================
     # MUSA

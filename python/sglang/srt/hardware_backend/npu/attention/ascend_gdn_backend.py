@@ -7,6 +7,7 @@ from sgl_kernel_npu.operators.attention.gdn import (
     recurrent_gated_delta_rule,
 )
 
+from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
@@ -47,6 +48,12 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         decode_backend = backends.decode
         prefill_backend = backends.prefill
         self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
+        if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
+            # GDN reads only device-resident lengths. Opt out so a hybrid
+            # Qwen3.5 model can run mirrorless once the full-attention backend
+            # also consumes device lengths only (flash_attn prefill + decode);
+            # HybridLinearAttnBackend ORs both children.
+            self.needs_cpu_seq_lens = False
 
     def supports_prefill_graph_extend(self) -> bool:
         # FLA needs host-side varlen tables; capturing the extend would freeze

@@ -154,6 +154,12 @@ class RadixAttention(nn.Module):
             and is_in_prefill_graph_scope()
             and forward_batch.forward_mode.is_extend()
             and (breakable_cg or full_cg)
+            # A backend whose prefill attention is recordable into the graph
+            # returns True here; its launch is captured instead of run at a
+            # break. Checked last so non-graph forwards never reach it.
+            and not get_attn_backend().captures_prefill_attention(
+                self, q, forward_batch, **kwargs
+            )
         )
         if use_eager_attention:
             # `head_cls` identifies DASH: its 2D router inputs return one
