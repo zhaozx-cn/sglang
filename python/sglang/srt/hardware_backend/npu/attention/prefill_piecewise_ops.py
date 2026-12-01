@@ -69,6 +69,21 @@ def _inplace_fake(*args, **kwargs) -> None:
     return None
 
 
+def _has_fake_tensor(*tensors) -> bool:
+    """Whether a tensor argument is fake.
+
+    The registered fake kernel normally handles this, but AOT's fake
+    propagation can still reach the real implementation when another library
+    owns the op registration. Executing the AscendC/GDN kernels on fake tensors
+    fails inside their meta kernels, so short-circuit instead.
+    """
+    from torch._subclasses.fake_tensor import is_fake
+
+    return any(
+        isinstance(t, torch.Tensor) and is_fake(t) for t in tensors if t is not None
+    )
+
+
 @register_custom_op(mutates_args=["output"], fake_impl=_inplace_fake)
 @register_split_op()
 def unified_attention_with_output(
@@ -81,6 +96,8 @@ def unified_attention_with_output(
     key_value_num_tokens: Optional[int] = None,
 ) -> None:
     """Full-attention core, eager between two captured prefill pieces."""
+    if _has_fake_tensor(q, k, v, output):
+        return
     _, attention_layer = _attention_context(layer_id)
     attention_layer.run_prefill_piecewise_attention(
         q,
@@ -102,5 +119,7 @@ def qwen_gdn_attention_core(
     layer_id: int,
 ) -> None:
     """GatedDeltaNet conv1d + recurrence, eager between captured pieces."""
+    if _has_fake_tensor(mixed_qkv, a, b, output):
+        return
     _, attention_layer = _attention_context(layer_id)
     attention_layer.run_prefill_piecewise_attention(mixed_qkv, a, b, output)

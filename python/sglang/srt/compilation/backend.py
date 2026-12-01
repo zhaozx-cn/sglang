@@ -235,6 +235,7 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
         self,
         module: torch.fx.GraphModule,
         compile_submod_names: list[str],
+        split_submod_names: list[str],
         inductor_config: dict[str, Any],
         graph_pool,
         compile_config: CompilationConfig,
@@ -245,6 +246,7 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
 
         self.fake_mode = detect_fake_mode()
         self.compile_submod_names = compile_submod_names
+        self.split_submod_names = split_submod_names
         self.graph_pool = graph_pool
         self.sglang_backend = sglang_backend
         # When True, it annoyingly dumps the torch.fx.Graph on errors.
@@ -267,6 +269,14 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
         kwargs: dict[str, Any],
     ) -> Any:
         assert isinstance(target, str)
+        if target in self.split_submod_names:
+            # Split ops stay eager; never execute them during the fake
+            # interpretation. Their kernels need real device tensors (an
+            # AscendC meta kernel can even reject fake tensors), and vLLM's
+            # equivalent interpreter reads example values instead of running
+            # the submodule.
+            return self._split_submodule_example_value(target)
+
         output = super().call_module(target, args, kwargs)
 
         if target in self.compile_submod_names:
@@ -309,6 +319,17 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
             compilation_counter.num_piecewise_capturable_graphs_seen += 1
 
         return output
+
+    def _split_submodule_example_value(self, target: str) -> Any:
+        """Fake value of a split submodule's output, without running it."""
+        submod = self.fetch_attr(target)
+        output_arg = submod.graph.output_node().args[0]
+        return fx.map_arg(
+            output_arg,
+            lambda node: node.meta.get("example_value")
+            if isinstance(node, fx.Node)
+            else node,
+        )
 
 
 model_tag: str = "backbone"
@@ -434,6 +455,7 @@ class SGLangBackend:
         PiecewiseCompileInterpreter(
             self.split_gm,
             submod_names_to_compile,
+            split_boundaries,
             self.inductor_config,
             self.graph_pool,
             self.compile_config,
