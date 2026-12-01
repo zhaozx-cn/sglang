@@ -348,7 +348,8 @@ class StartupWeightLoadManager:
             (not options.cuda_graph_enabled, "CUDA graph capture is disabled"),
             (
                 options.prefill_cuda_graph_backend == Backend.TC_PIECEWISE,
-                "tc_piecewise prefill CUDA graphs are not supported",
+                "tc_piecewise prefill graphs do not use the startup weight "
+                "load path",
             ),
             (type(loader) is not DefaultModelLoader, "DefaultModelLoader only"),
             (

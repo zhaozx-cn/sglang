@@ -26,6 +26,18 @@ class CompilationConfig:
     ):
         self.traced_files = set()
         self.capture_sizes = capture_sizes
+        # Shapes the FX compiler specializes on. Empty means one dynamic-shape
+        # compile; the NPU npugraph_ex path fills this with the capture buckets.
+        self.compile_sizes = []
+        # Split ops that must be present in the traced graph. A missing one
+        # means attention would be captured inside the graph, which must fail
+        # loudly instead of silently losing an eager seam.
+        self.required_split_ops = []
+        # When True, do not compile each piece for the dynamic shape while the
+        # FX graph is interpreted with fake inputs. The piecewise backend
+        # compiles it on the first real call instead (NPU npugraph_ex needs
+        # real device tensors).
+        self.defer_general_compile = False
         self.compiler = compiler
         self.enable_debug_mode = enable_debug_mode
         self.split_ops = []

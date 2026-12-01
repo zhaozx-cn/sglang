@@ -7,13 +7,37 @@ import torch.fx as fx
 
 from sglang.srt.compilation.compilation_config import CompilationConfig
 from sglang.srt.compilation.compilation_counter import compilation_counter
+from sglang.srt.compilation.compile_phase import (
+    get_pcg_capture_stream,
+    is_in_torch_compile_warmup,
+)
 from sglang.srt.compilation.cuda_piecewise_backend import CUDAPiecewiseBackend
 from sglang.srt.model_executor.runner_backend_utils.weak_ref_tensor import (
     weak_ref_tensors,
 )
+from sglang.srt.model_executor.runner_utils.pool import (
+    graph_pool_capture_scope,
+    graph_pool_replay_scope,
+)
+from sglang.srt.utils.log_utils import print_warning_once
 
 
 class NPUPiecewiseBackend(CUDAPiecewiseBackend):
+    """Capture one FX piece into a ``torch.npu.NPUGraph`` per token bucket.
+
+    Differences from the CUDA backend:
+      - per-bucket compilation comes from ``CompilationConfig.compile_sizes``
+        (npugraph_ex specializes on static shapes);
+      - the capture stream and replay scope follow the NPU graph runner;
+      - a piece whose runtime shape cannot be resolved from its SymInt
+        arguments falls back to the dynamic-shape callable instead of
+        indexing a missing bucket.
+    """
+
+    @staticmethod
+    def _input_addresses(args) -> list[int]:
+        return [x.data_ptr() for x in args if isinstance(x, torch.Tensor)]
+
     def __init__(
         self,
         graph: fx.GraphModule,
@@ -39,9 +63,20 @@ class NPUPiecewiseBackend(CUDAPiecewiseBackend):
         )
 
     def __call__(self, *args):
-        runtime_shape = args[self.sym_shape_indices[0]]
+        if not self.first_run_finished:
+            self.first_run_finished = True
+            self.check_for_ending_compilation()
+            return self.compiled_graph_for_general_shape(*args)
+
+        if len(self.sym_shape_indices) == 0:
+            return self.compiled_graph_for_general_shape(*args)
+
+        # Like the CUDA backend, the first symbolic argument is the token
+        # count; a later SymInt (seq_len, max_seq_len) must not select a
+        # bucket.
+        runtime_shape = int(args[self.sym_shape_indices[0]])
         if runtime_shape not in self.concrete_size_entries:
-            # we don't need to do anything for this shape
+            # Not a captured bucket: keep the dynamic-shape compiled callable.
             return self.compiled_graph_for_general_shape(*args)
 
         entry = self.concrete_size_entries[runtime_shape]
@@ -49,61 +84,89 @@ class NPUPiecewiseBackend(CUDAPiecewiseBackend):
         if entry.runnable is None:
             entry.runnable = self.compiled_graph_for_general_shape
 
+        # npugraph_ex specializes on static shapes, so the NPU backend fills
+        # compile_sizes with the capture buckets. CUDA leaves it empty.
+        if entry.need_to_compile and not entry.compiled:
+            entry.compiled = True
+            self.to_be_compiled_sizes.remove(runtime_shape)
+            entry.runnable = self.sglang_backend.compiler_manager.compile(
+                self.graph,
+                args,
+                self.inductor_config,
+                graph_index=self.piecewise_compile_index,
+                num_graphs=self.total_piecewise_compiles,
+                runtime_shape=runtime_shape,
+            )
+            if self.is_last_graph and not self.to_be_compiled_sizes:
+                self.check_for_ending_compilation()
+
+        if is_in_torch_compile_warmup():
+            return entry.runnable(*args)
+
         if entry.cudagraph is None:
             if entry.num_finished_warmup < 1:  # noqa
                 entry.num_finished_warmup += 1
                 return entry.runnable(*args)
 
-            if self.compile_config.get_enable_debug_mode():
-                input_addresses = [
-                    x.data_ptr() for x in args if isinstance(x, torch.Tensor)
-                ]
-                entry.input_addresses = input_addresses
+            stream = get_pcg_capture_stream()
+            if stream is None:
+                # A Dynamo recompile for a batch that was not warmed up has no
+                # capture stream. Run eagerly instead of crashing.
+                print_warning_once(
+                    "NPU piecewise capture stream is not set; running an "
+                    "unwarmed prefill piece eagerly."
+                )
+                return entry.runnable(*args)
+
+            # Attention allocates its output before the split op, so every
+            # piece input should still live at this address on replay. Record
+            # raw addresses (ints) instead of weak tensors: a weak tensor can
+            # be freed while its data_ptr is still comparable.
+            entry.input_addresses = self._input_addresses(args)
             npugraph = torch.npu.NPUGraph()
 
             with ExitStack() as stack:
                 if not self.is_first_graph:
-                    # during every model forward, we will capture
-                    # many pieces of cudagraphs (roughly one per layer).
-                    # running gc again and again across layers will
-                    # make the cudagraph capture very slow.
-                    # therefore, we only run gc for the first graph,
-                    # and disable gc for the rest of the graphs.
+                    # During one forward we capture a graph per layer. Running
+                    # gc/empty_cache each time makes capture very slow, so only
+                    # the first graph pays for it.
                     stack.enter_context(patch("gc.collect", lambda: None))
                     stack.enter_context(patch("torch.npu.empty_cache", lambda: None))
 
-                # mind-exploding: carefully manage the reference and memory.
-                with torch.npu.graph(npugraph, pool=self.graph_pool):
-                    # `output` is managed by pytorch's cudagraph pool
+                with (
+                    graph_pool_capture_scope(),
+                    torch.npu.graph(
+                        npugraph,
+                        pool=self.graph_pool,
+                        stream=stream,
+                        auto_dispatch_capture=True,
+                    ),
+                ):
+                    # `output` is managed by torch_npu's graph pool.
                     output = entry.runnable(*args)
                     if self.is_last_graph:
-                        # by converting it to weak ref,
-                        # the original `output` will immediately be released
-                        # to save memory. It is only safe to do this for
-                        # the last graph, because the output of the last graph
-                        # will not be used by any other cuda graph.
+                        # Weak refs release the original tensor immediately to
+                        # save memory; only the last graph's output is not read
+                        # by a later piece.
                         output = weak_ref_tensors(output)
 
-            # here we always use weak ref for the output
-            # to save memory
+            # Always store a weak ref for the output.
             entry.output = weak_ref_tensors(output)
             entry.cudagraph = npugraph
 
             compilation_counter.num_cudagraph_captured += 1
 
-            # important: we need to return the output, rather than
-            # the weak ref of the output, so that pytorch can correctly
-            # manage the memory during cuda graph capture
+            # Return the strong output so PyTorch can manage its lifetime
+            # during capture.
             return output
 
-        if self.compile_config.get_enable_debug_mode():
-            # check if the input addresses are the same
-            new_input_addresses = [
-                x.data_ptr() for x in args if isinstance(x, torch.Tensor)
-            ]
-            assert new_input_addresses == entry.input_addresses, (
-                "Input addresses for cudagraphs are different during replay."
-                f" Expected {entry.input_addresses}, got {new_input_addresses}"
+        live_addresses = self._input_addresses(args)
+        if live_addresses != entry.input_addresses:
+            print_warning_once(
+                "NPU piecewise replay input storage changed; running this "
+                "piece eagerly instead of replaying its captured graph."
             )
-        entry.cudagraph.replay()
+            return entry.runnable(*args)
+        with graph_pool_replay_scope():
+            entry.cudagraph.replay()
         return entry.output

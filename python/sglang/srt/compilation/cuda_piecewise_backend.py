@@ -82,7 +82,12 @@ class CUDAPiecewiseBackend:
         self.is_first_graph = piecewise_compile_index == 0
         self.is_last_graph = piecewise_compile_index == total_piecewise_compiles - 1
 
-        self.compile_sizes: set[int] = set([])
+        # Per-shape compilation is opt-in. CUDA keeps one dynamic-shape
+        # compile; the NPU npugraph_ex path fills this with the capture buckets
+        # because its FX compiler specializes on static shapes.
+        self.compile_sizes: set[int] = set(
+            getattr(compile_config, "compile_sizes", []) or []
+        )
         self.compile_config = compile_config
         self.cudagraph_capture_sizes: set[int] = set(compile_config.get_capture_sizes())
 

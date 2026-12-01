@@ -40,12 +40,16 @@ class Phase:
 class Backend:
     """CUDA graph capture backends a phase can use."""
 
-    # Temporary internal name while unreachable legacy branches are removed.
+    # torch.compile-driven piecewise capture. Only the NPU Qwen3.5 prefill
+    # path selects it; the decoder and every non-NPU platform reject it.
     TC_PIECEWISE = "tc_piecewise"
     FULL = "full"
     BREAKABLE = "breakable"
     DISABLED = "disabled"
-    ALL = (FULL, BREAKABLE, DISABLED)
+    DECODE_ALL = (FULL, BREAKABLE, DISABLED)
+    PREFILL_ALL = (FULL, BREAKABLE, TC_PIECEWISE, DISABLED)
+    # Union accepted by the shared --cuda-graph-config JSON parser.
+    ALL = PREFILL_ALL
 
 
 ALLOWED_BACKENDS_PER_PHASE = {
@@ -61,6 +65,7 @@ ALLOWED_BACKENDS_PER_PHASE = {
     Phase.PREFILL: (
         Backend.FULL,
         Backend.BREAKABLE,
+        Backend.TC_PIECEWISE,
         Backend.DISABLED,
     ),
 }
@@ -180,12 +185,11 @@ class CudaGraphConfig:
             if phase not in Phase.ALL or not isinstance(phase_settings, dict):
                 continue
             phase_cfg = getattr(cfg, phase)
-            if phase_settings.get("backend") == "tc_piecewise":
-                raise ValueError(
-                    "tc_piecewise was removed; select breakable, full, or disabled"
-                )
             if "tc_compiler" in phase_settings:
-                raise ValueError("tc_compiler was removed with tc_piecewise")
+                raise ValueError(
+                    "tc_compiler is not supported; the NPU tc_piecewise compiler "
+                    "is selected with SGLANG_NPU_PREFILL_PIECEWISE_COMPILER"
+                )
             allowed = ALLOWED_KEYS_PER_PHASE[phase]
             for key, value in phase_settings.items():
                 if key in allowed:
@@ -235,11 +239,7 @@ def cuda_graph_fully_disabled() -> bool:
 
 
 def parse_cuda_graph_backend_arg(raw: str) -> str:
-    """Reject the retired backend before argparse checks supported choices."""
-    if raw == "tc_piecewise":
-        raise argparse.ArgumentTypeError(
-            "tc_piecewise was removed; select breakable, full, or disabled"
-        )
+    """Validate the backend string before argparse checks supported choices."""
     return raw
 
 

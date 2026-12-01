@@ -21,6 +21,9 @@ from typing import TYPE_CHECKING, Optional
 import torch
 from torch import nn
 
+from sglang.srt.hardware_backend.npu.attention.prefill_piecewise_ops import (
+    unified_attention_with_output,
+)
 from sglang.srt.layers.attention.graph_utils import (
     _attention_on_real_rows,
     _zero_padded_tokens,
@@ -36,6 +39,9 @@ from sglang.srt.model_executor.forward_context import (
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -149,16 +155,25 @@ class RadixAttention(nn.Module):
                 v = v.view(-1, self.tp_v_head_num, self.v_head_dim)
         breakable_cg = is_in_breakable_cuda_graph()
         full_cg = is_in_full_prefill_graph()
+        # tc_piecewise splits the FX graph at the attention custom op instead
+        # of inserting a Dynamo break, so its attention body must always stay
+        # out of the captured pieces.
+        tc_piecewise = is_in_tc_piecewise_cuda_graph()
         use_eager_attention = (
             self.use_prefill_attention_wrapper
-            and is_in_prefill_graph_scope()
             and forward_batch.forward_mode.is_extend()
-            and (breakable_cg or full_cg)
-            # A backend whose prefill attention is recordable into the graph
-            # returns True here; its launch is captured instead of run at a
-            # break. Checked last so non-graph forwards never reach it.
-            and not get_attn_backend().captures_prefill_attention(
-                self, q, forward_batch, **kwargs
+            and (
+                tc_piecewise
+                or (
+                    is_in_prefill_graph_scope()
+                    and (breakable_cg or full_cg)
+                    # A backend whose prefill attention is recordable into the
+                    # graph returns True here; its launch is captured instead
+                    # of run at a break.
+                    and not get_attn_backend().captures_prefill_attention(
+                        self, q, forward_batch, **kwargs
+                    )
+                )
             )
         )
         if use_eager_attention:
@@ -178,17 +193,37 @@ class RadixAttention(nn.Module):
                 if return_lse
                 else None
             )
-            self._eager_attention(
-                q,
-                k,
-                v,
-                output,
-                save_kv_cache,
-                key_value_num_tokens,
-                idx_output,
-                lse,
-                **kwargs,
-            )
+            if tc_piecewise:
+                # Same contract as vLLM's `unified_attention_with_output`: the
+                # buffer was allocated above (inside the preceding captured
+                # piece) and the eager attention only writes it. Sparse/CP
+                # projections carry per-row tensors the op schema cannot take.
+                if idx_output is not None or lse is not None:
+                    raise RuntimeError(
+                        "NPU prefill piecewise graphs do not support sparse "
+                        "attention outputs or LSE yet"
+                    )
+                unified_attention_with_output(
+                    q,
+                    k,
+                    v,
+                    output,
+                    self.layer_id,
+                    save_kv_cache,
+                    key_value_num_tokens,
+                )
+            else:
+                self._eager_attention(
+                    q,
+                    k,
+                    v,
+                    output,
+                    save_kv_cache,
+                    key_value_num_tokens,
+                    idx_output,
+                    lse,
+                    **kwargs,
+                )
             if is_sparse:
                 return idx_output, output
             if return_lse:
@@ -209,6 +244,26 @@ class RadixAttention(nn.Module):
             )
         return get_attn_backend().forward(
             q, k, v, self, forward_batch, save_kv_cache, **kwargs
+        )
+
+    def run_prefill_piecewise_attention(
+        self,
+        q,
+        k,
+        v,
+        output,
+        *,
+        save_kv_cache: bool = True,
+        key_value_num_tokens: Optional[int] = None,
+    ) -> None:
+        """Body of the ``sglang.unified_attention_with_output`` split op."""
+        self._eager_attention(
+            q,
+            k,
+            v,
+            output,
+            save_kv_cache=save_kv_cache,
+            key_value_num_tokens=key_value_num_tokens,
         )
 
     @eager_on_graph

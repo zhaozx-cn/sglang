@@ -1348,6 +1348,11 @@ class Envs:
     # Request slots per captured flash_attn prefill graph; a batch with more
     # requests runs eager prefill. Bounds the padded request-axis tables.
     SGLANG_NPU_FLASH_ATTN_PREFILL_GRAPH_MAX_REQS = EnvInt(128)
+    # FX compiler for the NPU tc_piecewise prefill pieces. "eager" captures the
+    # split FX graph as-is; "npugraph_ex" first runs the Ascend graph compiler
+    # on each piece (vLLM-ascend PIECEWISE parity). Start with "eager" when
+    # debugging accuracy, then opt into npugraph_ex for performance.
+    SGLANG_NPU_PREFILL_PIECEWISE_COMPILER = EnvStr("eager")
 
     # ===================================================================
     # MUSA

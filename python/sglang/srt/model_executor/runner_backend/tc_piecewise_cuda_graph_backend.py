@@ -165,12 +165,15 @@ class TcPiecewiseCudaGraphBackend(BaseGraphBackend):
         compiler = self._compile_config.compiler
         with enable_tc_piecewise_cuda_graph():
             try:
-                if compiler != "eager":
+                # BaseFusedOp compile mode is a CUDA/ROCm contract. npugraph_ex
+                # is an FX optimizer, not a fused-op mode.
+                if compiler == "inductor":
                     _toggle_fused_ops(inner_model, reverse=False, num_tokens=16)
 
-                cuda_graph_runner._run_dummy_forward(
-                    num_tokens=cuda_graph_runner.capture_num_tokens[0]
-                )
+                with self.compile_pass_scope(cuda_graph_runner.capture_num_tokens[0]):
+                    cuda_graph_runner._run_dummy_forward(
+                        num_tokens=cuda_graph_runner.capture_num_tokens[0]
+                    )
 
                 if self._pool is None:
                     self._pool = get_or_create_global_graph_memory_pool(
@@ -190,9 +193,12 @@ class TcPiecewiseCudaGraphBackend(BaseGraphBackend):
                         # phase does per-shape JIT kernel warmup before each
                         # CUDA graph recording.  The N-iteration loop is
                         # redundant and extremely slow on ROCm (~30 min).
-                        cuda_graph_runner._run_dummy_forward(
-                            num_tokens=cuda_graph_runner.capture_num_tokens[-1]
-                        )
+                        with self.compile_pass_scope(
+                            cuda_graph_runner.capture_num_tokens[-1]
+                        ):
+                            cuda_graph_runner._run_dummy_forward(
+                                num_tokens=cuda_graph_runner.capture_num_tokens[-1]
+                            )
                     else:
                         compile_range = (
                             tqdm.tqdm(
@@ -206,7 +212,10 @@ class TcPiecewiseCudaGraphBackend(BaseGraphBackend):
                                 compile_range.set_description(
                                     f"Compiling num tokens ({num_tokens=})"
                                 )
-                            cuda_graph_runner._run_dummy_forward(num_tokens=num_tokens)
+                            with self.compile_pass_scope(num_tokens):
+                                cuda_graph_runner._run_dummy_forward(
+                                    num_tokens=num_tokens
+                                )
 
                 # Qwen3-VL deepstack embeddings are produced only after
                 # visual encoding. First trace the tensor branch above, then
@@ -219,7 +228,19 @@ class TcPiecewiseCudaGraphBackend(BaseGraphBackend):
                 _toggle_fused_ops(inner_model, reverse=True, num_tokens=16)
 
     @contextmanager
+    def compile_pass_scope(self, num_tokens: int):
+        """Hook for device backends to publish capture-time static layout.
+
+        The compile pass traces the model with one bucket at a time; graph
+        backends that size collectives from the live row count must publish
+        that bucket width here as well, or the trace hits a host sync.
+        """
+        yield
+
+    @contextmanager
     def capture_session(self, stream: torch.cuda.Stream):
+        if stream is None:
+            stream = self._device_module.Stream()
         self._capture_stream = stream
         try:
             with self.replay_session():

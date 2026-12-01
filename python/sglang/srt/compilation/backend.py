@@ -4,7 +4,6 @@
 
 
 import ast
-import dataclasses
 import logging
 import os
 import pprint
@@ -23,6 +22,11 @@ from sglang.srt.compilation.compiler_interface import EagerAdapter, InductorAdap
 from sglang.srt.compilation.cuda_piecewise_backend import CUDAPiecewiseBackend
 from sglang.srt.compilation.npu_piecewise_backend import NPUPiecewiseBackend
 from sglang.srt.compilation.pass_manager import PostGradPassManager
+from sglang.srt.compilation.split_graph import (
+    SplitItem,
+    collect_split_ops,
+    split_graph,
+)
 from sglang.srt.compilation.xpu_piecewise_backend import XPUPiecewiseBackend
 from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
@@ -37,6 +41,10 @@ def make_compiler(config: CompilationConfig):
         return EagerAdapter()
     elif config.compiler == "inductor":
         return InductorAdaptor()
+    elif config.compiler == "npugraph_ex":
+        from sglang.srt.compilation.npu_compiler import NPUGraphExAdaptor
+
+        return NPUGraphExAdaptor()
     else:
         raise ValueError(f"Unknown compiler: {config.compiler}")
 
@@ -219,60 +227,6 @@ class CompilerManager:
         return compiled_graph
 
 
-@dataclasses.dataclass
-class SplitItem:
-    submod_name: str
-    graph_id: int
-    is_splitting_graph: bool
-    graph: fx.GraphModule
-
-
-def split_graph(
-    graph: fx.GraphModule, ops: list[str]
-) -> tuple[fx.GraphModule, list[SplitItem]]:
-    # split graph by ops
-    subgraph_id = 0
-    node_to_subgraph_id = {}
-    split_op_graphs = []
-    for node in graph.graph.nodes:
-        if node.op in ("output", "placeholder"):
-            continue
-        if node.op == "call_function" and str(node.target) in ops:
-            subgraph_id += 1
-            node_to_subgraph_id[node] = subgraph_id
-            split_op_graphs.append(subgraph_id)
-            subgraph_id += 1
-        else:
-            node_to_subgraph_id[node] = subgraph_id
-
-    # `keep_original_order` is important!
-    # otherwise pytorch might reorder the nodes and
-    # the semantics of the graph will change when we
-    # have mutations in the graph
-    split_gm = torch.fx.passes.split_module.split_module(
-        graph, None, lambda node: node_to_subgraph_id[node], keep_original_order=True
-    )
-
-    outputs = []
-
-    names = [name for (name, module) in split_gm.named_modules()]
-
-    for name in names:
-        if "." in name or name == "":
-            # recursive child module or the root module
-            continue
-
-        module = getattr(split_gm, name)
-
-        graph_id = int(name.replace("submod_", ""))
-        outputs.append(SplitItem(name, graph_id, (graph_id in split_op_graphs), module))
-
-    # sort by intetger graph_id, rather than string name
-    outputs.sort(key=lambda x: x.graph_id)
-
-    return split_gm, outputs
-
-
 compilation_start_time = 0.0
 
 
@@ -322,16 +276,23 @@ class PiecewiseCompileInterpreter(torch.fx.Interpreter):
                 i for i, x in enumerate(args) if isinstance(x, torch.SymInt)
             ]
             global compilation_start_time
-            compiled_graph_for_dynamic_shape = (
-                self.sglang_backend.compiler_manager.compile(
-                    submod,
-                    args,
-                    self.inductor_config,
-                    graph_index=index,
-                    num_graphs=len(self.compile_submod_names),
-                    runtime_shape=None,
+            if self.compile_config.defer_general_compile:
+                # The graph is interpreted with fake inputs here. Device
+                # compilers such as npugraph_ex need real tensors, so they
+                # compile this piece on its first real call instead and the
+                # FX graph itself serves unexpected shapes.
+                compiled_graph_for_dynamic_shape = submod
+            else:
+                compiled_graph_for_dynamic_shape = (
+                    self.sglang_backend.compiler_manager.compile(
+                        submod,
+                        args,
+                        self.inductor_config,
+                        graph_index=index,
+                        num_graphs=len(self.compile_submod_names),
+                        runtime_shape=None,
+                    )
                 )
-            )
 
             self.module.__dict__[target] = make_backend(
                 submod,
@@ -429,6 +390,19 @@ class SGLangBackend:
         self.graph = graph
         self.configure_post_pass()
 
+        required = set(self.compile_config.required_split_ops)
+        if required:
+            present = collect_split_ops(graph, self.compile_config.split_ops)
+            missing = sorted(required - present)
+            if missing:
+                raise RuntimeError(
+                    "Piecewise prefill graph is missing required split op(s) "
+                    f"{missing}: attention would be captured inside the graph. "
+                    "Check that the attention custom op is called on this path "
+                    "and that split_graph recognises its target name. "
+                    f"Present: {sorted(present)}"
+                )
+
         self.split_gm, self.piecewise_graphs = split_graph(
             graph,
             self.compile_config.split_ops,
@@ -441,6 +415,15 @@ class SGLangBackend:
         lazy_format_graph_code("after split", self.split_gm)
 
         compilation_counter.num_piecewise_graphs_seen += len(self.piecewise_graphs)
+
+        split_boundaries = [
+            item.submod_name for item in self.piecewise_graphs if item.is_splitting_graph
+        ]
+        logger.info(
+            "Piecewise prefill graph split into %d segments with %d eager split ops",
+            len(self.piecewise_graphs),
+            len(split_boundaries),
+        )
 
         submod_names_to_compile = [
             item.submod_name

@@ -1,0 +1,106 @@
+# Copyright 2023-2026 SGLang Team
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+"""Attention kernels as custom-op split points for NPU prefill piecewise graphs.
+
+vLLM-ascend's PIECEWISE mode registers ``unified_attention_with_output`` and
+``qwen_gdn_attention_core`` in ``CompilationConfig.splitting_ops``: the op node
+becomes a hard boundary in the FX graph, the surrounding tensor regions are
+compiled/captured per token bucket, and attention itself runs eagerly against
+the live ``ForwardBatch``.
+
+This module is the SGLang equivalent for Qwen3.5. The call sites
+(``RadixAttention`` / ``RadixLinearAttention``) allocate the output buffer
+before invoking the op, so the buffer belongs to the preceding compiled
+region and its address stays stable across replay. The op body only *writes*
+it, exactly like vLLM's ``*_with_output`` ops.
+
+The custom op schema cannot carry a module or a ``ForwardBatch``. The live
+per-forward objects therefore come from ``TcPiecewiseForwardContext``, which
+the prefill runner publishes for both capture and replay (vLLM resolves them
+from ``ForwardContext`` by layer name in the same way).
+"""
+
+from __future__ import annotations
+
+from typing import Optional
+
+import torch
+
+from sglang.srt.compilation.compilation_config import register_split_op
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    get_tc_piecewise_forward_context,
+)
+from sglang.srt.utils.custom_op import register_custom_op
+
+# Names consumed by CompilationConfig.split_ops. Keep them next to the op
+# definitions so the backend and the graph splitter cannot drift apart.
+UNIFIED_ATTENTION_SPLIT_OP = "sglang.unified_attention_with_output"
+GDN_ATTENTION_SPLIT_OP = "sglang.qwen_gdn_attention_core"
+PREFILL_PIECEWISE_SPLIT_OPS = (
+    UNIFIED_ATTENTION_SPLIT_OP,
+    GDN_ATTENTION_SPLIT_OP,
+)
+
+
+def _attention_context(layer_id: int):
+    context = get_tc_piecewise_forward_context()
+    if context is None:
+        raise RuntimeError(
+            "Qwen3.5 prefill piecewise attention ran outside the tc_piecewise "
+            "forward context. This op is only valid while the NPU prefill "
+            "piecewise graph backend owns the forward."
+        )
+    return context, context.attention_layers[layer_id]
+
+
+def _inplace_fake(*args, **kwargs) -> None:
+    """Meta/fake implementation: the op only writes a preallocated buffer."""
+    return None
+
+
+@register_custom_op(mutates_args=["output"], fake_impl=_inplace_fake)
+@register_split_op()
+def unified_attention_with_output(
+    q: torch.Tensor,
+    k: Optional[torch.Tensor],
+    v: Optional[torch.Tensor],
+    output: torch.Tensor,
+    layer_id: int,
+    save_kv_cache: bool = True,
+    key_value_num_tokens: Optional[int] = None,
+) -> None:
+    """Full-attention core, eager between two captured prefill pieces."""
+    _, attention_layer = _attention_context(layer_id)
+    attention_layer.run_prefill_piecewise_attention(
+        q,
+        k,
+        v,
+        output,
+        save_kv_cache=save_kv_cache,
+        key_value_num_tokens=key_value_num_tokens,
+    )
+
+
+@register_custom_op(mutates_args=["output"], fake_impl=_inplace_fake)
+@register_split_op()
+def qwen_gdn_attention_core(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    output: torch.Tensor,
+    layer_id: int,
+) -> None:
+    """GatedDeltaNet conv1d + recurrence, eager between captured pieces."""
+    _, attention_layer = _attention_context(layer_id)
+    attention_layer.run_prefill_piecewise_attention(mixed_qkv, a, b, output)

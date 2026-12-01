@@ -20,12 +20,18 @@ from typing import TYPE_CHECKING, Optional, Tuple, Union
 import torch
 from torch import nn
 
+from sglang.srt.hardware_backend.npu.attention.prefill_piecewise_ops import (
+    qwen_gdn_attention_core,
+)
 from sglang.srt.model_executor.forward_context import (
     get_attn_backend,
 )
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
     is_in_breakable_cuda_graph,
+)
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
 )
 from sglang.srt.model_executor.runner_utils.forward_batch import get_forward_batch
 from sglang.srt.model_executor.runner_utils.prefill_graph import (
@@ -94,14 +100,22 @@ class RadixLinearAttention(nn.Module):
         b: torch.Tensor,
     ) -> torch.Tensor:
         is_extend = forward_batch.forward_mode.is_extend()
+        # tc_piecewise makes this attention a custom-op split point, so the
+        # GDN core always stays out of the captured pieces.
+        tc_piecewise = is_in_tc_piecewise_cuda_graph()
         if (
-            is_in_prefill_graph_scope()
-            and is_extend
+            is_extend
             and (
-                is_in_full_prefill_graph()
+                tc_piecewise
                 or (
-                    is_in_breakable_cuda_graph()
-                    and forward_batch.forward_mode.is_extend_without_speculative()
+                    is_in_prefill_graph_scope()
+                    and (
+                        is_in_full_prefill_graph()
+                        or (
+                            is_in_breakable_cuda_graph()
+                            and forward_batch.forward_mode.is_extend_without_speculative()
+                        )
+                    )
                 )
             )
         ):
@@ -112,7 +126,15 @@ class RadixLinearAttention(nn.Module):
                 dtype=mixed_qkv.dtype,
                 device=mixed_qkv.device,
             )
-            if is_in_breakable_cuda_graph() and _linear_extend_in_graph():
+            if tc_piecewise:
+                qwen_gdn_attention_core(
+                    mixed_qkv,
+                    a,
+                    b,
+                    output,
+                    self.layer_id,
+                )
+            elif is_in_breakable_cuda_graph() and _linear_extend_in_graph():
                 _linear_attention_with_output_impl(
                     mixed_qkv, a, b, output, self, forward_batch
                 )
@@ -154,6 +176,12 @@ class RadixLinearAttention(nn.Module):
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+        )
+
+    def run_prefill_piecewise_attention(self, mixed_qkv, a, b, output) -> None:
+        """Body of the ``sglang.qwen_gdn_attention_core`` split op."""
+        _linear_attention_with_output_impl(
+            mixed_qkv, a, b, output, self, get_forward_batch()
         )
 
     @eager_on_graph
