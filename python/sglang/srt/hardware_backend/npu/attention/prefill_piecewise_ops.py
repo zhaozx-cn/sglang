@@ -84,6 +84,19 @@ def _has_fake_tensor(*tensors) -> bool:
     )
 
 
+def _compile_time_call(*tensors) -> bool:
+    """Whether this op invocation belongs to tracing/compilation, not execution.
+
+    vLLM-ascend's ``qwen_gdn_attention_core`` returns early when
+    ``forward_context.attn_metadata`` is None (profile/V1 path), so its Python
+    body never reaches FLA during compile. SGLang's equivalent body has no such
+    state; a compile-time call must short-circuit here. The device kernels run
+    only during the real eager capture/replay forwards (and the pre-install
+    warmup), where ``is_compiling()`` is False.
+    """
+    return torch.compiler.is_compiling() or _has_fake_tensor(*tensors)
+
+
 @register_custom_op(mutates_args=["output"], fake_impl=_inplace_fake)
 @register_split_op()
 def unified_attention_with_output(
@@ -96,7 +109,7 @@ def unified_attention_with_output(
     key_value_num_tokens: Optional[int] = None,
 ) -> None:
     """Full-attention core, eager between two captured prefill pieces."""
-    if _has_fake_tensor(q, k, v, output):
+    if _compile_time_call(q, k, v, output):
         return
     _, attention_layer = _attention_context(layer_id)
     attention_layer.run_prefill_piecewise_attention(
@@ -119,7 +132,7 @@ def qwen_gdn_attention_core(
     layer_id: int,
 ) -> None:
     """GatedDeltaNet conv1d + recurrence, eager between captured pieces."""
-    if _has_fake_tensor(mixed_qkv, a, b, output):
+    if _compile_time_call(mixed_qkv, a, b, output):
         return
     _, attention_layer = _attention_context(layer_id)
     attention_layer.run_prefill_piecewise_attention(mixed_qkv, a, b, output)
