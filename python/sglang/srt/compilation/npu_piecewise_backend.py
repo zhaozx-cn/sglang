@@ -22,6 +22,25 @@ from sglang.srt.model_executor.runner_utils.pool import (
 from sglang.srt.utils.log_utils import print_warning_once
 
 
+def _weak_ref_outputs(value: Any) -> Any:
+    """Weak-ref every tensor leaf of a piece output, keeping scalar leaves.
+
+    split_module threads a piece's used values to the next piece, and those can
+    include a SymInt value (the token count) next to tensors. torch_npu's
+    ``_weak_ref_tensor`` only accepts tensors, so recurse instead of handing the
+    whole container to ``weak_ref_tensors``.
+    """
+    if isinstance(value, torch.Tensor):
+        return weak_ref_tensors(value)
+    if isinstance(value, tuple):
+        return tuple(_weak_ref_outputs(item) for item in value)
+    if isinstance(value, list):
+        return [_weak_ref_outputs(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _weak_ref_outputs(item) for key, item in value.items()}
+    return value
+
+
 class NPUPiecewiseBackend(CUDAPiecewiseBackend):
     """Capture one FX piece into a ``torch.npu.NPUGraph`` per token bucket.
 
@@ -144,14 +163,9 @@ class NPUPiecewiseBackend(CUDAPiecewiseBackend):
                 ):
                     # `output` is managed by torch_npu's graph pool.
                     output = entry.runnable(*args)
-                    if self.is_last_graph:
-                        # Weak refs release the original tensor immediately to
-                        # save memory; only the last graph's output is not read
-                        # by a later piece.
-                        output = weak_ref_tensors(output)
 
-            # Always store a weak ref for the output.
-            entry.output = weak_ref_tensors(output)
+            # Store weak tensor refs, keeping scalar (SymInt) leaves as-is.
+            entry.output = _weak_ref_outputs(output)
             entry.cudagraph = npugraph
 
             compilation_counter.num_cudagraph_captured += 1
