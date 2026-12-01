@@ -112,7 +112,11 @@ def allocate_attention_outputs(layer, query, value, index_query):
         if sparse or layer.qk_head_dim != layer.v_head_dim
         else query.shape
     )
-    output = torch.empty(shape, dtype=dtype, device=query.device)
+    # Tensor.new_empty instead of torch.empty(device=...): torch_npu's
+    # transfer_to_npu wraps torch.empty with a torch.compiler.disable'd
+    # device-translation helper, which breaks fullgraph tracing of the prefill
+    # pieces. new_empty derives device/dtype from `query`, so it is equivalent.
+    output = query.new_empty(shape, dtype=dtype)
     index_output = (
         query.new_empty(
             (rows, index_query.shape[1] * index_query.shape[2]), dtype=dtype

@@ -120,11 +120,13 @@ class RadixLinearAttention(nn.Module):
             )
         ):
             # Output shape from linear attention: (1, seq_len, num_v_heads, head_v_dim)
+            # Allocate with a tensor method rather than torch.empty(device=...):
+            # torch_npu's transfer_to_npu wraps the latter with a
+            # torch.compiler.disable'd device-translation helper, which breaks
+            # fullgraph tracing of the prefill pieces.
             seq_len = mixed_qkv.shape[0]
-            output = torch.empty(
-                (1, seq_len, self.num_v_heads, self.head_v_dim),
-                dtype=mixed_qkv.dtype,
-                device=mixed_qkv.device,
+            output = mixed_qkv.new_empty(
+                (1, seq_len, self.num_v_heads, self.head_v_dim)
             )
             if tc_piecewise:
                 qwen_gdn_attention_core(
