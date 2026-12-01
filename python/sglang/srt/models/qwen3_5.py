@@ -304,14 +304,11 @@ if _is_cpu:
     )
 
 if _is_npu:
-    from sgl_kernel_npu.operators.activation import (
-        fused_sigmoid_mul as npu_fused_sigmoid_mul,
-    )
-
-    # NPU uses the Ascend-tuned implementation; other backends keep the
-    # original Triton kernel.
-    from sgl_kernel_npu.operators.attention.gdn import (
+    # NPU uses the Ascend-tuned implementations, wrapped as opaque custom ops:
+    # triton-ascend launches are not traceable by Dynamo (see traceable_kernels).
+    from sglang.srt.hardware_backend.npu.traceable_kernels import (
         fused_qkvzba_split_reshape_cat_contiguous,
+        fused_sigmoid_mul as npu_fused_sigmoid_mul,
     )
 
 
@@ -355,7 +352,8 @@ def _select_fused_ar_input_for_linear(hidden_states, linear: nn.Module):
 
 
 if _is_npu:
-    from sgl_kernel_npu.operators.norm import (
+    # Opaque custom-op wrappers: triton-ascend launches break Dynamo tracing.
+    from sglang.srt.hardware_backend.npu.traceable_kernels import (
         split_qkv_rmsnorm_mrope,
         split_qkvgate_gemma_rmsnorm_rope,
     )

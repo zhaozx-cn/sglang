@@ -593,7 +593,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     gate = self.shared_expert_gate(hidden_states)
                     shared_output = sigmoid_gate_mul_broadcast(shared_output, gate)
                 elif _is_npu:
-                    from sgl_kernel_npu.operators.activation import (
+                    from sglang.srt.hardware_backend.npu.traceable_kernels import (
                         fused_sigmoid_mul_broadcast,
                     )
 
@@ -672,7 +672,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         """Apply the dense shared-expert gate on the auxiliary stream."""
         if self.shared_expert_gate is None:
             return shared_output
-        from sgl_kernel_npu.operators.activation import (
+        from sglang.srt.hardware_backend.npu.traceable_kernels import (
             fused_sigmoid_mul_broadcast,
         )
 
