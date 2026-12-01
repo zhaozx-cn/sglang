@@ -29,6 +29,7 @@ seams are the registered split ops.
 
 from __future__ import annotations
 
+import logging
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
@@ -57,6 +58,8 @@ if TYPE_CHECKING:
         BaseCudaGraphRunner,
     )
     from sglang.srt.model_executor.runner.shape_key import ShapeKey
+
+logger = logging.getLogger(__name__)
 
 _NPU_PIECEWISE_COMPILERS = ("eager", "npugraph_ex")
 
@@ -88,9 +91,26 @@ class PiecewiseNPUGraphBackend(TcPiecewiseCudaGraphBackend):
             raise ValueError(
                 "NPU tc_piecewise prefill graph does not support draft workers"
             )
-        if model_runner.model_config.is_multimodal:
+        if parallel.pp_size > 1:
             raise ValueError(
-                "NPU tc_piecewise prefill graph is only wired for text-only Qwen3.5"
+                "NPU tc_piecewise prefill graph requires PP=1; the captured "
+                "graph is per-stage and PP is not wired."
+            )
+        if model_runner.model_config.is_multimodal:
+            # Qwen3.5 checkpoints are usually Qwen3_5*ForConditionalGeneration
+            # (a VL wrapper). The piecewise path captures the text decoder
+            # (`model.model`), so the vision tower and the multimodal embedding
+            # merge stay eager and are not part of any captured segment. Image
+            # batches that add tensor inputs to the decoder (mrope positions,
+            # deepstack embeds) miss the captured guards and fall back to eager
+            # through NPUPiecewiseBackend; that is correct but slower, so log it.
+            logger.info(
+                "NPU tc_piecewise prefill graph: multimodal Qwen3.5 (%s); only "
+                "the text decoder is compiled/captured. Vision and multimodal "
+                "embedding run eagerly. Text-only batches use the captured "
+                "graph; image batches pass a fresh deepstack tensor into the "
+                "decoder, miss the capture guards and recompile to eager.",
+                (model_runner.model_config.hf_config.architectures or ["?"])[0],
             )
         if model_runner.spec_algorithm.is_speculative():
             raise ValueError(
