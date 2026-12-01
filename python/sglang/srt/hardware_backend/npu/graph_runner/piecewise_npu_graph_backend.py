@@ -33,6 +33,8 @@ import logging
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+import torch
+
 from sglang.srt.compilation.compilation_config import CompilationConfig
 from sglang.srt.compilation.compile import install_torch_compiled
 from sglang.srt.compilation.compile_phase import set_pcg_capture_stream
@@ -62,6 +64,78 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _NPU_PIECEWISE_COMPILERS = ("eager", "npugraph_ex")
+
+# torch_npu's transfer_to_npu wraps these with a Python shim that rewrites
+# "cuda" device arguments. The shim itself is fine, but it calls
+# ``_replace_cuda_to_npu_in_list``, which torch_npu marks with
+# ``@torch._dynamo.disable`` so Dynamo cannot trace any of these calls
+# (``Unsupported: Skip calling torch.compiler.disable()d function``). SGLang
+# always passes explicit npu devices/dtypes, so during the trace windows we
+# temporarily use the original torch functions (available as ``__wrapped__``).
+_UNWRAP_TORCH_ALLOCATORS = (
+    "empty",
+    "empty_like",
+    "empty_strided",
+    "zeros",
+    "zeros_like",
+    "ones",
+    "ones_like",
+    "full",
+    "full_like",
+    "tensor",
+    "arange",
+    "range",
+    "rand",
+    "randn",
+    "randint",
+    "rand_like",
+    "randn_like",
+    "randint_like",
+    "scalar_tensor",
+    "as_tensor",
+    "eye",
+    "linspace",
+    "logspace",
+    "normal",
+    "randperm",
+)
+_UNWRAP_TENSOR_ALLOCATORS = (
+    "new_empty",
+    "new_empty_strided",
+    "new_full",
+    "new_ones",
+    "new_tensor",
+    "new_zeros",
+    "to",
+    "pin_memory",
+)
+
+
+@contextmanager
+def _unwrap_transfer_to_npu_allocators():
+    """Expose the original torch allocators while Dynamo traces model code."""
+    saved: list[tuple[Any, str, Any]] = []
+
+    def _unwrap(owner: Any, names: tuple[str, ...]) -> None:
+        for name in names:
+            fn = getattr(owner, name, None)
+            original = getattr(fn, "__wrapped__", None)
+            if original is None:
+                continue
+            saved.append((owner, name, fn))
+            setattr(owner, name, original)
+
+    try:
+        _unwrap(torch, _UNWRAP_TORCH_ALLOCATORS)
+        _unwrap(torch.Tensor, _UNWRAP_TENSOR_ALLOCATORS)
+        yield
+    finally:
+        for owner, name, fn in reversed(saved):
+            setattr(owner, name, fn)
+
+
+def _is_transfer_to_npu_active() -> bool:
+    return getattr(torch.empty, "__wrapped__", None) is not None
 
 
 class PiecewiseNPUGraphBackend(TcPiecewiseCudaGraphBackend):
@@ -140,6 +214,23 @@ class PiecewiseNPUGraphBackend(TcPiecewiseCudaGraphBackend):
                 "prefill=allgather; AllToAllV reads live expert counts from "
                 "the host, which capture cannot do"
             )
+
+    def _run_compile_pass(self, cuda_graph_runner) -> None:
+        # The whole compile pass traces model code; the transfer_to_npu shims
+        # must be out of the way for every Dynamo/graph call inside it.
+        if not _is_transfer_to_npu_active():
+            super()._run_compile_pass(cuda_graph_runner)
+            return
+        with _unwrap_transfer_to_npu_allocators():
+            super()._run_compile_pass(cuda_graph_runner)
+
+    def replay(self, shape_key, static_forward_batch, **kwargs):
+        # A guard miss recompiles a graph during replay; keep the traceable
+        # allocators visible for that call too.
+        if not _is_transfer_to_npu_active():
+            return super().replay(shape_key, static_forward_batch, **kwargs)
+        with _unwrap_transfer_to_npu_allocators():
+            return super().replay(shape_key, static_forward_batch, **kwargs)
 
     def build_compilation_config(self, server_args) -> CompilationConfig:
         prefill = get_exec().graph.cuda_graph_config.prefill
@@ -225,8 +316,11 @@ class PiecewiseNPUGraphBackend(TcPiecewiseCudaGraphBackend):
         # ascend_ops allgather sizes its buffers from the live row count, which
         # a captured segment cannot read. Publish the bucket width for warmup
         # and capture, exactly as BreakableNPUGraphBackend does.
-        with get_forward().scoped(
-            ascend_allgather_row_sizes=[shape_key.size] * self._tp_group.world_size
+        with (
+            get_forward().scoped(
+                ascend_allgather_row_sizes=[shape_key.size] * self._tp_group.world_size
+            ),
+            _unwrap_transfer_to_npu_allocators(),
         ):
             super().capture_one(
                 shape_key,

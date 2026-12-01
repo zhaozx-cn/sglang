@@ -8,6 +8,7 @@
 
 from contextlib import nullcontext
 from functools import lru_cache
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -387,6 +388,78 @@ def _layer_norm_fwd(
 if _is_npu:
     from sgl_kernel_npu.operators.norm import layer_norm_fwd as _layer_norm_fwd
 
+    from sglang.srt.utils.custom_op import register_custom_op
+
+    def _npu_rms_norm_gated_fake(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        z: Optional[torch.Tensor],
+        eps: float,
+        group_size: Optional[int],
+        norm_before_gate: bool,
+        is_rms_norm: bool,
+        activation: str,
+    ) -> torch.Tensor:
+        return x.new_empty(x.shape)
+
+    @register_custom_op(fake_impl=_npu_rms_norm_gated_fake)
+    def npu_rms_norm_gated(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        bias: Optional[torch.Tensor],
+        z: Optional[torch.Tensor],
+        eps: float,
+        group_size: Optional[int],
+        norm_before_gate: bool,
+        is_rms_norm: bool,
+        activation: str,
+    ) -> torch.Tensor:
+        """Fused gated norm as one opaque op.
+
+        The sgl-kernel-npu implementation allocates its output/statistics with
+        torch.empty(device=...); torch_npu's transfer_to_npu wraps those calls
+        with a torch.compiler.disable'd device-rewrite helper, which aborts
+        fullgraph tracing of the prefill pieces. Keeping the whole kernel
+        opaque also lets the prefill graph capture its launches as one node.
+        """
+        if activation == "sigmoid":
+            gate = None
+            if z is not None:
+                gate = torch.sigmoid(z.reshape_as(x).float())
+
+            norm_input = x
+            if gate is not None and not norm_before_gate:
+                norm_input = (x.float() * gate).to(x.dtype)
+
+            y, _, _ = _layer_norm_fwd(
+                norm_input,
+                weight,
+                bias,
+                eps,
+                z=None,
+                group_size=group_size,
+                norm_before_gate=norm_before_gate,
+                is_rms_norm=is_rms_norm,
+            )
+            if gate is not None and norm_before_gate:
+                y = (y.float() * gate).to(x.dtype)
+            return y
+
+        assert activation == "swish", "NPU only supports swish or sigmoid activation"
+        y, _, _ = _layer_norm_fwd(
+            x,
+            weight,
+            bias,
+            eps,
+            z=z,
+            group_size=group_size,
+            norm_before_gate=norm_before_gate,
+            is_rms_norm=is_rms_norm,
+            activation=activation,
+        )
+        return y
+
 
 def rms_norm_gated(
     *,
@@ -425,53 +498,20 @@ def rms_norm_gated(
     if bias is not None:
         bias = bias.contiguous()
     if _is_npu:
-        if activation == "sigmoid":
-            # Qwen3.8-Flash-Next needs output = RMSNorm(x) * sigmoid(z).
-            #
-            # The current NPU _layer_norm_fwd computes the following, where
-            # norm is RMSNorm if is_rms_norm=True, otherwise LayerNorm:
-            #   z provided, norm_before_gate=True:  y = norm(x) * swish(z)
-            #   z provided, norm_before_gate=False: y = norm(x * swish(z))
-            #   z=None, either order:               y = norm(x)
-            # Its activation argument is currently ignored: with z provided,
-            # the gate is always swish(z) = z * sigmoid(z), not sigmoid(z).
-            # With z=None, gating is skipped entirely, so even specifying
-            # activation="swish" would not apply swish to anything.
-            #
-            # We therefore pass z=None and omit activation to use only the
-            # kernel's normalization, then apply sigmoid(z) ourselves:
-            #   norm_before_gate=True:
-            #     norm_input = x; y = norm(x); output = y * sigmoid(z).
-            #   norm_before_gate=False:
-            #     norm_input = x * sigmoid(z); output = y = norm(norm_input).
-            # For this model, the first case gives RMSNorm(x) * sigmoid(z).
-            #
-            # TODO: Replace this adapter with a fused sgl-kernel-npu kernel
-            # once it supports sigmoid gating and passes accuracy and NPU
-            # graph tests for both gate orders and supported layouts.
-            gate = None
-            if z is not None:
-                gate = torch.sigmoid(z.reshape_as(x).float())
-
-            norm_input = x
-            if gate is not None and not norm_before_gate:
-                norm_input = (x.float() * gate).to(x.dtype)
-
-            y, _, _ = _layer_norm_fwd(
-                norm_input,
-                weight,
-                bias,
-                eps,
-                z=None,
-                group_size=group_size,
-                norm_before_gate=norm_before_gate,
-                is_rms_norm=is_rms_norm,
-            )
-            if gate is not None and norm_before_gate:
-                y = (y.float() * gate).to(x.dtype)
-
-            return y.reshape(x_shape_og)
-        assert activation == "swish", "NPU only supports swish or sigmoid activation"
+        # One opaque op: see npu_rms_norm_gated for why the kernel internals
+        # must stay out of Dynamo's view on NPU.
+        y = npu_rms_norm_gated(
+            x,
+            weight,
+            bias,
+            z,
+            eps,
+            group_size,
+            norm_before_gate,
+            is_rms_norm,
+            activation,
+        )
+        return y.reshape(x_shape_og)
     y, mean, rstd = _layer_norm_fwd(
         x,
         weight,
