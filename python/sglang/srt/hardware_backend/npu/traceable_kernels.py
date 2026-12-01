@@ -43,6 +43,7 @@ if is_npu():
     from sgl_kernel_npu.operators.attention.gdn import (
         fused_qkvzba_split_reshape_cat_contiguous as _fused_qkvzba_split,
     )
+    from sgl_kernel_npu.operators.norm import l1_norm as _l1_norm
     from sgl_kernel_npu.operators.norm import (
         split_qkv_rmsnorm_mrope as _split_qkv_rmsnorm_mrope,
     )
@@ -62,6 +63,13 @@ if is_npu():
         x: torch.Tensor, gate: torch.Tensor
     ) -> torch.Tensor:
         return _fused_sigmoid_mul_broadcast(x, gate)
+
+    def _fake_l1_norm(x: torch.Tensor) -> torch.Tensor:
+        return x.new_empty(x.shape)
+
+    @register_custom_op(fake_impl=_fake_l1_norm)
+    def l1_norm(x: torch.Tensor) -> torch.Tensor:
+        return _l1_norm(x)
 
     def _fake_qkvzba_split(
         mixed_qkvz: torch.Tensor,

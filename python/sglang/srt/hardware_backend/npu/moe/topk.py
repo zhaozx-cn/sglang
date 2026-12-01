@@ -58,7 +58,7 @@ def fused_topk_npu(
         )
 
         if renormalize:
-            from sgl_kernel_npu.operators.norm import l1_norm
+            from sglang.srt.hardware_backend.npu.traceable_kernels import l1_norm
 
             topk_weights = l1_norm(
                 topk_weights
