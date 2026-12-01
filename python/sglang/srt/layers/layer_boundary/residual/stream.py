@@ -15,7 +15,6 @@
 
 from typing import Callable, Optional, Union
 
-import msgspec
 import torch
 
 from sglang.srt.layers.layer_boundary.layout import SumGroup, _sum_group
@@ -23,13 +22,21 @@ from sglang.srt.layers.layer_boundary.output import DeferredFinalize, UnreducedO
 from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
 
 
-class DeclaredSum(msgspec.Struct, frozen=True):
+class DeclaredSum:
     """A sum every output owes to its declared input edge. complete_sum is
     the producer's custom implementation bound to this invocation, or None
-    for the ordinary group all-reduce."""
+    for the ordinary group all-reduce.
 
-    group: SumGroup
-    complete_sum: Optional[Callable] = None
+    Plain Python class for the same reason as Contribution: this is created
+    per stage inside the compiled forward and Dynamo cannot replay-construct a
+    msgspec Struct (gb2404).
+    """
+
+    __slots__ = ("group", "complete_sum")
+
+    def __init__(self, group: SumGroup, complete_sum: Optional[Callable] = None):
+        self.group = group
+        self.complete_sum = complete_sum
 
     def complete(self, value):
         if self.complete_sum is not None:
@@ -37,8 +44,13 @@ class DeclaredSum(msgspec.Struct, frozen=True):
         return _sum_group(self.group).all_reduce(value)
 
 
-class Contribution(msgspec.Struct):
+class Contribution:
     """Own a producer's output, residual update and outstanding completion.
+
+    This is a plain Python class, not a msgspec Struct: Dynamo constructs one
+    per layer inside the compiled prefill body, and msgspec's C ``__new__`` is
+    not replay-safe under ``torch.compile`` ("Unsupported object.__new__
+    user-defined class construction", gb2404).
 
     Fields:
         value: Contribution tensor (an unreduced output's partial), or None
@@ -50,9 +62,17 @@ class Contribution(msgspec.Struct):
     Completing owed work clears owed but does not apply the residual update.
     """
 
-    value: Optional[torch.Tensor]
-    update: Optional[ResidualUpdate]
-    owed: Union[UnreducedOutput, DeclaredSum, DeferredFinalize, None] = None
+    __slots__ = ("value", "update", "owed")
+
+    def __init__(
+        self,
+        value: Optional[torch.Tensor],
+        update: Optional[ResidualUpdate],
+        owed: Union[UnreducedOutput, DeclaredSum, DeferredFinalize, None] = None,
+    ):
+        self.value = value
+        self.update = update
+        self.owed = owed
 
     def for_boundary(self):
         # These forms are private inputs to the existing fused-kernel adapters.
@@ -77,10 +97,16 @@ class Contribution(msgspec.Struct):
         self.update = None
 
 
-class OwedOutput(msgspec.Struct, frozen=True):
-    """Opaque model-facing handle. Only its boundary may read the contribution."""
+class OwedOutput:
+    """Opaque model-facing handle. Only its boundary may read the contribution.
 
-    contribution: Contribution
+    Plain Python class: constructed while tracing the compiled prefill layers.
+    """
+
+    __slots__ = ("contribution",)
+
+    def __init__(self, contribution: Contribution):
+        self.contribution = contribution
 
 
 class ResidualStream:
@@ -218,8 +244,12 @@ class ResidualStream:
         elif isinstance(pending.owed, DeclaredSum):
             value = pending.owed.complete(pending.value.clone())
         elif isinstance(pending.owed, UnreducedOutput):
-            value = msgspec.structs.replace(
-                pending.owed, partial=pending.value.clone()
+            owed = pending.owed
+            value = UnreducedOutput(
+                pending.value.clone(),
+                group=owed.group,
+                reduce_to_dp_local=owed.reduce_to_dp_local,
+                complete_sum=owed.complete_sum,
             ).complete()
         else:
             raise NotImplementedError("a finalize handoff requires main-output capture")
