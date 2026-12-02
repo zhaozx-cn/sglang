@@ -98,11 +98,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 self.forward_metadata.query_start_loc
             ).to(torch.int32)
 
-        # FLA's `npu_chunk_gated_delta_rule_fwd` materializes list metadata with
-        # `torch.tensor(list, device=q.device)` inside the op wrapper. Passing
-        # lists therefore costs two H2D copies *per GDN layer*. Materialize the
-        # int64 device tables once per forward instead; the wrapper forwards an
-        # existing int64 tensor on the right device without copying.
+        # FLA's `npu_chunk_gated_delta_rule_fwd` takes the varlen tables as
+        # host int64 tensors. Build them once per forward instead of per layer;
+        # the wrapper moves the CPU tensors to the activation device itself.
         # Decode and target verify keep their existing paths.
         self.fla_cu_seqlens = None
         self.fla_chunk_indices = None
@@ -121,10 +119,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             ]
             device = cache_indices.device
             self.fla_cu_seqlens = torch.tensor(
-                cu_seqlens, dtype=torch.int64, device=device
+                cu_seqlens, dtype=torch.int64, device="cpu"
             )
             self.fla_chunk_indices = torch.tensor(
-                chunk_indices, dtype=torch.int64, device=device
+                chunk_indices, dtype=torch.int64, device="cpu"
             )
             empty_sequences = [
                 seq
