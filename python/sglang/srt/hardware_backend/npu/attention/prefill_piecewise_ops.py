@@ -123,6 +123,37 @@ def unified_attention_with_output(
 
 
 @register_custom_op(mutates_args=["output"], fake_impl=_inplace_fake)
+def qwen_moe_forward_with_output(
+    hidden_states: torch.Tensor,
+    output: torch.Tensor,
+    layer_id: int,
+) -> None:
+    """Run one whole MoE block as an opaque node inside a captured piece.
+
+    The MoE body must run as Python at capture time: its shared-expert dual
+    stream uses ``torch.npu.stream``/``Event``, which is host-side scheduling
+    and cannot be traced into the FX graph. As an opaque op the body executes
+    during capture (where ``torch.compiler.is_compiling()`` is False, so the
+    dual-stream branch is taken) and the launches land in the NPUGraph.
+    """
+    if _has_fake_tensor(hidden_states, output):
+        return
+    context = get_tc_piecewise_forward_context()
+    if context is None or context.moe_fusions is None:
+        raise RuntimeError(
+            "qwen_moe_forward_with_output ran outside the tc_piecewise forward "
+            "context"
+        )
+    moe = context.moe_fusions[layer_id]
+    if moe is None:
+        raise RuntimeError(f"no MoE block registered for layer {layer_id}")
+    result = moe.forward_impl(
+        hidden_states, forward_batch=context.forward_batch
+    )
+    output.copy_(result)
+
+
+@register_custom_op(mutates_args=["output"], fake_impl=_inplace_fake)
 @register_split_op()
 def qwen_gdn_attention_core(
     mixed_qkv: torch.Tensor,

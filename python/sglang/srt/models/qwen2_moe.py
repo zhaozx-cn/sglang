@@ -1023,6 +1023,31 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         forward_batch: Optional[ForwardBatch] = None,
         defer_finalize: bool = False,
     ) -> torch.Tensor:
+        # NPU tc_piecewise prefill: keep the whole MoE block opaque so its
+        # dual-stream schedule (host-side torch.npu.stream/Event calls) runs at
+        # capture time instead of being fixed to the sequential fallback during
+        # Dynamo tracing. See qwen_moe_forward_with_output.
+        if (
+            _is_npu
+            and not defer_finalize
+            and isinstance(hidden_states, torch.Tensor)
+            and is_in_tc_piecewise_cuda_graph()
+        ):
+            from sglang.srt.hardware_backend.npu.attention.prefill_piecewise_ops import (
+                qwen_moe_forward_with_output,
+            )
+
+            output = hidden_states.new_empty(hidden_states.shape)
+            qwen_moe_forward_with_output(hidden_states, output, self.layer_id)
+            return output
+        return self.forward_impl(hidden_states, forward_batch, defer_finalize)
+
+    def forward_impl(
+        self,
+        hidden_states: torch.Tensor,
+        forward_batch: Optional[ForwardBatch] = None,
+        defer_finalize: bool = False,
+    ) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
         hidden_states = hidden_states.view(-1, hidden_dim)
         if defer_finalize and num_tokens == 0:
