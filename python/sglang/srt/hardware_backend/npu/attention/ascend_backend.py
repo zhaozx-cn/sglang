@@ -599,13 +599,18 @@ class AscendAttnBackend(AttentionBackend):
 
         self.attn_cp_size = get_parallel().attn_cp_size
 
-        # ops-transformer flash_attn prefill path. Its sequence lengths are
-        # device tensors instead of FIA's host IntArrays, so the call has no
-        # host-side input list and needs no per-layer device-to-host read: the
-        # launch is recordable into a breakable prefill graph.
-        self.use_flash_attn_prefill = False
-        if self._want_flash_attn_prefill():
-            self.use_flash_attn_prefill = self._init_flash_attn_prefill()
+        # ops-transformer flash_attn operators. The prefill path follows its
+        # own default (breakable prefill graph / ASCEND_USE_FA); the
+        # SGLANG_NPU_USE_FLASH_ATTN switch now only selects the decode path.
+        self.flash_attn = None
+        self.flash_attn_metadata = None
+        want_flash_attn_prefill = self._want_flash_attn_prefill()
+        want_flash_attn_decode = self._want_flash_attn_decode()
+        flash_attn_loaded = False
+        if want_flash_attn_prefill or want_flash_attn_decode:
+            flash_attn_loaded = self._load_flash_attn_operators()
+
+        self.use_flash_attn_prefill = want_flash_attn_prefill and flash_attn_loaded
 
         # Opt into recording the prefill attention into the breakable graph.
         # This requires the captured-metadata contract (fixed addresses refreshed
@@ -644,7 +649,7 @@ class AscendAttnBackend(AttentionBackend):
         # row per request and feeds the operator the paged KV lengths as a
         # device tensor, so no host-side KV-length list is read.
         self.use_flash_attn_decode = False
-        if self.use_flash_attn_prefill:
+        if want_flash_attn_decode and flash_attn_loaded:
             decode_blocker = self._flash_attn_decode_blocker()
             if decode_blocker is None:
                 self.use_flash_attn_decode = True
@@ -691,7 +696,7 @@ class AscendAttnBackend(AttentionBackend):
 
     def _flash_attn_decode_blocker(self) -> Optional[str]:
         """Why plain decode cannot use flash_attn here, or None if it can."""
-        if not getattr(self, "use_flash_attn_prefill", False):
+        if getattr(self, "flash_attn", None) is None:
             return "the flash_attn operator is not loaded"
         if self.use_mla or self.use_dsa:
             return "MLA/DSA decode keeps its own path"
@@ -800,37 +805,51 @@ class AscendAttnBackend(AttentionBackend):
         Enabled on Ascend 950 whenever prefill graphs are captured (the case
         the device-only signature exists for) or when the legacy
         ``ASCEND_USE_FA`` switch asks for a flash-attention prefill.
-        ``SGLANG_NPU_USE_FLASH_ATTN`` overrides the default in both directions.
+        ``SGLANG_NPU_USE_FLASH_ATTN`` only selects the decode path now, so the
+        prefill decision stays exactly as it was before that switch existed.
         """
         if self.use_mla or self.is_draft_worker or self.is_dllm_model:
             return False
         if self.use_quant_flash_attn:
             # QFA already owns the prefill attention on MXFP8 KV models.
             return False
-        if envs.SGLANG_NPU_USE_FLASH_ATTN.is_set():
-            return bool(envs.SGLANG_NPU_USE_FLASH_ATTN.get())
         return self.use_fa or check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
 
-    def _init_flash_attn_prefill(self) -> bool:
-        """Import the operator and enable the path, or explain why not."""
+    def _want_flash_attn_decode(self) -> bool:
+        """Whether to try the ops-transformer flash_attn decode path.
+
+        ``SGLANG_NPU_USE_FLASH_ATTN`` is the decode-side switch: set to 1 it
+        enables this path without touching prefill, set to 0 it disables it
+        even when prefill flash_attn is on. Unset keeps the legacy default of
+        following the prefill decision.
+        """
+        if self.use_mla or self.is_draft_worker or self.is_dllm_model:
+            return False
+        if self.use_quant_flash_attn:
+            return False
+        if envs.SGLANG_NPU_USE_FLASH_ATTN.is_set():
+            return bool(envs.SGLANG_NPU_USE_FLASH_ATTN.get())
+        return self._want_flash_attn_prefill()
+
+    def _load_flash_attn_operators(self) -> bool:
+        """Import the operator pair used by the prefill/decode paths."""
         if not is_npu_arch35():
             logger.info(
                 "ops-transformer flash_attn requires Ascend 950 (arch35); "
-                "keeping the FIA prefill path."
+                "keeping the existing attention path."
             )
             return False
         operators = _load_vendor_flash_attn()
         if operators is None:
             logger.warning(
-                "cann-ops-transformer is unavailable; keeping the FIA "
-                "prefill path. Install it to enable the prefill "
-                "flash_attn operator."
+                "cann-ops-transformer is unavailable; keeping the existing "
+                "attention path. Install it to enable flash_attn."
             )
             return False
         self.flash_attn, self.flash_attn_metadata = operators
         logger.info(
-            "Ascend prefill attention uses the ops-transformer flash_attn "
-            "operator (device-only sequence lengths)."
+            "ops-transformer flash_attn operator loaded (device-only "
+            "sequence lengths)."
         )
         return True
 

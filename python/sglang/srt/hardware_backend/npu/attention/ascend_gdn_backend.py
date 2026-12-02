@@ -204,23 +204,89 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         key = key.view(1, bs, layer.num_k_heads, layer.head_k_dim)
         value = value.view(1, bs, layer.num_v_heads, layer.head_v_dim)
 
-        core_attn_out = self.kernel_dispatcher.decode(
-            q=query,
-            k=key,
-            v=value,
-            a=a,
-            b=b,
-            A_log=layer.A_log,
-            dt_bias=layer.dt_bias,
-            ssm_states=ssm_states,
-            cache_indices=cache_indices,
-            query_start_loc=query_start_loc,
-        )
+        if (
+            envs.SGLANG_NPU_GDN_DECODE_RECURRENT_KERNEL.get()
+            and mixed_qkv.dtype == torch.bfloat16
+        ):
+            core_attn_out = self._decode_recurrent_kernel(
+                layer=layer,
+                query=query,
+                key=key,
+                value=value,
+                a=a,
+                b=b,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+            )
+        else:
+            core_attn_out = self.kernel_dispatcher.decode(
+                q=query,
+                k=key,
+                v=value,
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+            )
 
         self._track_mamba_state_decode(
             forward_batch, conv_states, ssm_states, cache_indices
         )
         return core_attn_out
+
+    def _decode_recurrent_kernel(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        query_start_loc: torch.Tensor,
+    ) -> torch.Tensor:
+        """Decode one token per request with fla_npu's recurrent kernel.
+
+        Same operator vLLM-ascend uses for decode. Unlike ``fused_gdn_decode``
+        it does not normalize Q/K or apply the beta sigmoid inside the kernel,
+        so both are done here; ``g`` stays the natural-log decay produced by
+        ``fused_gdn_gating`` and the kernel applies ``exp``.
+        """
+        from fla_npu.ops.ascendc import recurrent_gated_delta_rule
+        from sgl_kernel_npu.fla.l2norm import l2norm_fwd
+
+        g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+        g = g.reshape(-1, layer.num_v_heads).contiguous()
+        beta = beta.reshape(-1, layer.num_v_heads).to(query.dtype).contiguous()
+
+        q = l2norm_fwd(query.squeeze(0).contiguous())
+        k = l2norm_fwd(key.squeeze(0).contiguous())
+        v = value.squeeze(0).contiguous()
+
+        # The operator walks cumulative sequence lengths ([0, 1, 2, ...] for
+        # one token per request) and one state slot per token.
+        cu_seqlens = query_start_loc.to(torch.int32)
+        state_indices = cache_indices.to(torch.int32).reshape(-1)
+
+        out = recurrent_gated_delta_rule(
+            q,
+            k,
+            v,
+            ssm_states,
+            beta=beta,
+            scale=layer.head_k_dim**-0.5,
+            actual_seq_lengths=cu_seqlens,
+            ssm_state_indices=state_indices,
+            g=g,
+        )
+        # [tokens, Hv, Dv] -> [1, tokens, Hv, Dv]
+        return out.unsqueeze(0)
 
     def forward_extend(
         self,

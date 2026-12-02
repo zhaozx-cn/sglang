@@ -1333,10 +1333,12 @@ class Envs:
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for
     # models whose attention consumes device-resident sequence lengths only.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
-    # Select the ops-transformer flash_attn operator for causal paged prefill
-    # and plain decode. Unset keeps the default: enabled on Ascend 950 when
-    # prefill graphs are captured (or when ASCEND_USE_FA is set), otherwise the
-    # FIA path is used. Set to 1 to force it, 0 to force FIA.
+    # Select the ops-transformer flash_attn operator for plain decode only.
+    # Prefill keeps its own default (enabled on Ascend 950 when prefill graphs
+    # are captured, or when ASCEND_USE_FA is set); this switch no longer
+    # changes the prefill path. Set to 1 to enable flash_attn decode without
+    # touching prefill, 0 to force the FIA decode path. Unset follows the
+    # prefill decision, as before.
     SGLANG_NPU_USE_FLASH_ATTN = EnvBool(None)
     # Record the flash_attn prefill launch into the breakable prefill graph.
     # Set to 0 to keep the eager attention break for A/B or debugging.
@@ -1353,6 +1355,11 @@ class Envs:
     # on each piece (vLLM-ascend PIECEWISE parity). Start with "eager" when
     # debugging accuracy, then opt into npugraph_ex for performance.
     SGLANG_NPU_PREFILL_PIECEWISE_COMPILER = EnvStr("eager")
+    # Decode GDN with fla_npu's recurrent_gated_delta_rule (one sequential
+    # kernel per request, the operator vLLM-ascend uses for decode) instead of
+    # the fused_gdn_decode path. Q/K L2 norm and the beta sigmoid are then done
+    # outside the kernel. Opt-in for A/B and accuracy validation.
+    SGLANG_NPU_GDN_DECODE_RECURRENT_KERNEL = EnvBool(False)
 
     # ===================================================================
     # MUSA
