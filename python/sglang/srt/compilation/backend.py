@@ -480,4 +480,7 @@ class SGLangBackend:
                     f.write(src)
 
         self._called = True
+        # Publish the stitched graph for backends that replay it directly and
+        # skip torch.compile's guard/cache lookup (see compile.py).
+        self.compile_config.direct_callable = self.split_gm
         return self.split_gm

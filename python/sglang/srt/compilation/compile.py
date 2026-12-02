@@ -170,7 +170,47 @@ def install_torch_compiled(
             return SGLangBackend(compile_config, graph_pool)(gm, ex)
 
     compiled_codes: list[type(original_code)] = []
-    state = {"compiled": False, "compiled_callable": None}
+    state = {
+        "compiled": False,
+        "compiled_callable": None,
+        "direct_callable": None,
+        "direct_inputs": None,
+        "trace_none": None,
+    }
+
+    def _none_form(bound) -> dict:
+        """Which parameters were None at trace time.
+
+        torch.compile specializes None/non-None argument shapes (an optional
+        tensor that was None during the trace may be baked into the graph as a
+        constant). Direct replay only reuses the graph while that form is
+        unchanged; a different form falls back to torch.compile so Dynamo can
+        retrace or pick the right cached graph.
+        """
+        return {
+            name: value is None
+            for name, value in bound.arguments.items()
+            if name != "self"
+        }
+
+    def _direct_callable_inputs(direct, forward_fn):
+        """Placeholder names if ``direct`` can serve forward's call form."""
+        graph = getattr(direct, "graph", None)
+        if graph is None:
+            return None
+        params = list(inspect.signature(forward_fn).parameters.values())[1:]
+        if any(
+            p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+            for p in params
+        ):
+            # *args / **kwargs call forms are not representable as fixed graph
+            # inputs; keep torch.compile's argument normalization.
+            return None
+        names = {p.name for p in params}
+        placeholders = {node.name for node in graph.nodes if node.op == "placeholder"}
+        if not placeholders <= names:
+            return None
+        return placeholders
 
     def bytecode_hook(old_code, new_code):
         if old_code is not original_code:
@@ -226,11 +266,41 @@ def install_torch_compiled(
         state["compiled"] = True
         state["compiled_callable"] = compiled_callable
 
+        if compile_config is not None and getattr(
+            compile_config, "direct_replay", False
+        ):
+            direct = compile_config.direct_callable
+            direct_inputs = (
+                _direct_callable_inputs(direct, unbound_fwd)
+                if direct is not None
+                else None
+            )
+            if direct_inputs:
+                state["direct_callable"] = direct
+                state["direct_inputs"] = direct_inputs
+                state["trace_none"] = _none_form(ba)
+
     def trampoline(self, *args, **kwargs):
         use_compiled = is_in_tc_piecewise_cuda_graph()
         if use_compiled:
             if not state["compiled"]:
                 _ensure_compiled(self, *args, **kwargs)
+
+            direct = state["direct_callable"]
+            if direct is not None:
+                # torch.compile's wrapper would run a Dynamo guard/cache lookup
+                # on every call. The split FX graph already owns the per-shape
+                # dispatch (each piece replays its own device graph), so replay
+                # it directly with the graph's own inputs.
+                signature = inspect.signature(unbound_fwd)
+                bound = signature.bind(self, *args, **kwargs)
+                bound.apply_defaults()
+                if _none_form(bound) == state["trace_none"]:
+                    direct_kwargs = {
+                        name: bound.arguments[name]
+                        for name in state["direct_inputs"]
+                    }
+                    return direct(**direct_kwargs)
 
             compiled_callable = state["compiled_callable"]
             return compiled_callable(*args, **kwargs)

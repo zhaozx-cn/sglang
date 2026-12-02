@@ -38,6 +38,12 @@ class CompilationConfig:
         # compiles it on the first real call instead (NPU npugraph_ex needs
         # real device tensors).
         self.defer_general_compile = False
+        # Skip torch.compile's per-call Dynamo guard/cache lookup on replay by
+        # calling the stitched split FX graph directly. Only backends that own
+        # their per-shape cache (NPU tc_piecewise) opt in; the FX graph itself
+        # is still produced by torch.compile during the compile pass.
+        self.direct_replay = False
+        self.direct_callable = None
         self.compiler = compiler
         self.enable_debug_mode = enable_debug_mode
         self.split_ops = []

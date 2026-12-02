@@ -264,6 +264,10 @@ class PiecewiseNPUGraphBackend(TcPiecewiseCudaGraphBackend):
         if compiler == "npugraph_ex":
             # npugraph_ex specializes on static shapes; compile each bucket.
             config.compile_sizes = list(config.capture_sizes)
+        # Replay owns the per-shape cache (each piece replays its own NPUGraph),
+        # so call the stitched split graph directly instead of re-entering
+        # torch.compile's Dynamo guard/cache lookup on every prefill.
+        config.direct_replay = True
         return config
 
     @staticmethod
