@@ -1,4 +1,4 @@
-from typing import Optional, Sequence, Tuple, Union
+from typing import Optional, Tuple, Union
 
 import torch
 from sgl_kernel_npu.operators.attention.gdn import (
@@ -74,7 +74,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         bs: int,
         forward_mode: ForwardMode,
         spec_info: Optional[Union[EagleDraftInput, EagleVerifyInput]],
-        seq_lens_cpu: Optional[Sequence[int]] = None,
     ):
         cache_indices = self.forward_metadata.mamba_cache_indices
         self.num_accept_tokens = torch.ones(
@@ -104,22 +103,14 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         # lists therefore costs two H2D copies *per GDN layer*. Materialize the
         # int64 device tables once per forward instead; the wrapper forwards an
         # existing int64 tensor on the right device without copying.
-        #
-        # The tables come from the scheduler's CPU-side query lengths, so the
-        # old `query_start_loc.to("cpu").tolist()` D2H sync disappears as well.
         # Decode and target verify keep their existing paths.
         self.fla_cu_seqlens = None
         self.fla_chunk_indices = None
         self.fla_empty_seq_indices = None
         if forward_mode.is_prefill() and not forward_mode.is_target_verify():
-            if seq_lens_cpu is not None:
-                cu_seqlens = [0]
-                for length in seq_lens_cpu:
-                    cu_seqlens.append(cu_seqlens[-1] + int(length))
-            else:
-                cu_seqlens = self.forward_metadata.query_start_loc.to(
-                    device="cpu", dtype=torch.int64
-                ).tolist()
+            cu_seqlens = self.forward_metadata.query_start_loc.to(
+                device="cpu", dtype=torch.int64
+            ).tolist()
             chunk_indices = [
                 index
                 for seq, (begin, end) in enumerate(
@@ -157,7 +148,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             forward_batch.batch_size,
             forward_batch.forward_mode,
             forward_batch.spec_info,
-            forward_batch.extend_seq_lens_cpu,
         )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = True
@@ -170,7 +160,6 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             forward_batch.batch_size,
             forward_batch.forward_mode,
             forward_batch.spec_info,
-            forward_batch.extend_seq_lens_cpu,
         )
         self._prepare_mamba_track_metadata(forward_batch)
         self.graph_mode = False
