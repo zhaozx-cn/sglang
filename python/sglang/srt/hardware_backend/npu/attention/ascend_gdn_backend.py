@@ -98,40 +98,37 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 self.forward_metadata.query_start_loc
             ).to(torch.int32)
 
-        # FLA's `npu_chunk_gated_delta_rule_fwd` takes the varlen tables as
-        # host int64 tensors. Build them once per forward instead of per layer;
-        # the wrapper moves the CPU tensors to the activation device itself.
-        # Decode and target verify keep their existing paths.
+        # The FLA launcher consumes host int arrays. Prepare them once per
+        # forward, rather than synchronizing the same sequence boundaries in
+        # every GDN layer. Decode and target verify keep their existing paths.
+        # Breakable prefill graphs never reach this at capture time: metadata
+        # init runs outside the segments and the GDN body itself replays as an
+        # eager break, so these tables always describe the live batch.
         self.fla_cu_seqlens = None
         self.fla_chunk_indices = None
         self.fla_empty_seq_indices = None
         if forward_mode.is_prefill() and not forward_mode.is_target_verify():
-            cu_seqlens = self.forward_metadata.query_start_loc.to(
+            self.fla_cu_seqlens = self.forward_metadata.query_start_loc.to(
                 device="cpu", dtype=torch.int64
             ).tolist()
-            chunk_indices = [
+            self.fla_chunk_indices = [
                 index
                 for seq, (begin, end) in enumerate(
-                    zip(cu_seqlens, cu_seqlens[1:])
+                    zip(self.fla_cu_seqlens, self.fla_cu_seqlens[1:])
                 )
                 for chunk in range((end - begin + 63) // 64)
                 for index in (seq, chunk)
             ]
-            device = cache_indices.device
-            self.fla_cu_seqlens = torch.tensor(
-                cu_seqlens, dtype=torch.int64, device="cpu"
-            )
-            self.fla_chunk_indices = torch.tensor(
-                chunk_indices, dtype=torch.int64, device="cpu"
-            )
             empty_sequences = [
                 seq
-                for seq, (begin, end) in enumerate(zip(cu_seqlens, cu_seqlens[1:]))
+                for seq, (begin, end) in enumerate(
+                    zip(self.fla_cu_seqlens, self.fla_cu_seqlens[1:])
+                )
                 if begin == end
             ]
             if empty_sequences:
                 self.fla_empty_seq_indices = torch.tensor(
-                    empty_sequences, dtype=torch.int64, device=device
+                    empty_sequences, dtype=torch.int64, device=cache_indices.device
                 )
 
     def init_forward_metadata_out_graph(
