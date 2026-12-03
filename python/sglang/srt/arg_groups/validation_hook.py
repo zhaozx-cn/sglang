@@ -304,6 +304,7 @@ def check_server_args(server_args: Any):
                 tp_size=cfg.tp_size,
                 pp_size=cfg.pp_size,
             ),
+            moe_a2a_backend=getattr(cfg, "moe_a2a_backend", "none"),
         )
 
     assert not (cfg.disable_cuda_graph_padding and cfg.enable_torch_compile), (

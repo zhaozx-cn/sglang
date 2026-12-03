@@ -310,6 +310,27 @@ if _is_npu:
         fused_qkvzba_split_reshape_cat_contiguous,
         fused_sigmoid_mul as npu_fused_sigmoid_mul,
     )
+    from sglang.srt.hardware_backend.npu.super_kernel import (
+        SCOPE_ATTENTION,
+        SCOPE_DECODER,
+        SCOPE_MOE,
+        active_super_kernel_scope,
+        super_kernel_scope_begin,
+        super_kernel_scope_end,
+    )
+else:
+    # Keep the model source platform-neutral: non-NPU builds never import the
+    # NPU-only helper or touch torch_npu scope APIs.
+    SCOPE_ATTENTION = SCOPE_DECODER = SCOPE_MOE = None
+
+    def active_super_kernel_scope():
+        return None
+
+    def super_kernel_scope_begin(*_args, **_kwargs):
+        return None
+
+    def super_kernel_scope_end(*_args, **_kwargs):
+        return None
 
 
 def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
@@ -1241,6 +1262,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         super().__init__()
         self.config = config
         self.layer_id = layer_id
+        self._super_kernel_scope = active_super_kernel_scope()
 
         self.linear_attn = Qwen3_5GatedDeltaNet(
             config, layer_id, quant_config, alt_stream, prefix
@@ -1312,7 +1334,15 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         **kwargs,
     ):
         forward_batch = kwargs.get("forward_batch", None)
+        # Super Kernel is a decode-only transformation; prefill (including any
+        # captured prefill graph) must not carry the markers.
+        scope = (
+            self._super_kernel_scope
+            if forward_batch.forward_mode.is_decode()
+            else None
+        )
 
+        super_kernel_scope_begin(scope, SCOPE_DECODER, self.layer_id)
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
@@ -1322,15 +1352,18 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         # fused AR+quant hands down a (fp8, scale) / (bf16, fp8, scale) tuple
         hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
         if not forward_batch.forward_mode.is_idle() and hs.shape[0] > 0:
+            super_kernel_scope_begin(scope, SCOPE_ATTENTION, self.layer_id)
             hidden_states = self.linear_attn(
                 hidden_states,
                 forward_batch,
             )
+            super_kernel_scope_end(scope, SCOPE_ATTENTION, self.layer_id)
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
 
+        super_kernel_scope_begin(scope, SCOPE_MOE, self.layer_id)
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
                 hidden_states = self.mlp(
@@ -1340,7 +1373,10 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 )
             else:
                 hidden_states = self.mlp(hidden_states)
-        return ffn_exit.finish(hidden_states)
+        super_kernel_scope_end(scope, SCOPE_MOE, self.layer_id)
+        output = ffn_exit.finish(hidden_states)
+        super_kernel_scope_end(scope, SCOPE_DECODER, self.layer_id)
+        return output
 
 
 def _refreshes_rope_cos_sin(
@@ -1416,6 +1452,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         self.rope_theta, rope_scaling = get_rope_config(config)
         self.partial_rotary_factor = getattr(config, "partial_rotary_factor", 1.0)
         self.layer_id = layer_id
+        self._super_kernel_scope = active_super_kernel_scope()
 
         # If rope_scaling doesn't specify a scaling type, treat as no scaling
         if rope_scaling and not ("rope_type" in rope_scaling or "type" in rope_scaling):
@@ -1767,6 +1804,14 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         captured_last_layer_outputs: Optional[AuxHiddenStateAccumulator] = None,
         **kwargs,
     ):
+        # Super Kernel is a decode-only transformation; prefill (including any
+        # captured prefill graph) must not carry the markers.
+        scope = (
+            self._super_kernel_scope
+            if forward_batch.forward_mode.is_decode()
+            else None
+        )
+        super_kernel_scope_begin(scope, SCOPE_DECODER, self.layer_id)
         hidden_states = self.attn_boundary.prepare(
             hidden_states,
             forward_batch,
@@ -1776,15 +1821,18 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         # fused AR+quant hands down a (fp8, scale) / (bf16, fp8, scale) tuple
         hs = hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states
         if not forward_batch.forward_mode.is_idle() and hs.shape[0] > 0:
+            super_kernel_scope_begin(scope, SCOPE_ATTENTION, self.layer_id)
             hidden_states = self.self_attention(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
+            super_kernel_scope_end(scope, SCOPE_ATTENTION, self.layer_id)
 
         # Fully Connected
         hidden_states = self.attn_boundary.finish(hidden_states, forward_batch)
         hidden_states = self.ffn_boundary.prepare(hidden_states, forward_batch)
+        super_kernel_scope_begin(scope, SCOPE_MOE, self.layer_id)
         with self.ffn_boundary.exit(forward_batch) as ffn_exit:
             if isinstance(self.mlp, Qwen2MoeSparseMoeBlock):
                 hidden_states = self.mlp(
@@ -1794,7 +1842,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
                 )
             else:
                 hidden_states = self.mlp(hidden_states)
-        return ffn_exit.finish(hidden_states)
+        super_kernel_scope_end(scope, SCOPE_MOE, self.layer_id)
+        output = ffn_exit.finish(hidden_states)
+        super_kernel_scope_end(scope, SCOPE_DECODER, self.layer_id)
+        return output
 
 
 ALL_DECODER_LAYER_TYPES = {

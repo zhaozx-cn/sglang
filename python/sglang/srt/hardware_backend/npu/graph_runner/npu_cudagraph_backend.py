@@ -31,6 +31,10 @@ from sglang.srt.distributed.device_communicators.pynccl_allocator import (
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.hardware_backend.npu.attention.dcp import get_mla_dcp_backend
+from sglang.srt.hardware_backend.npu.super_kernel import (
+    optimize_super_kernel,
+    super_kernel_capture_scope,
+)
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_graph_backend import (
     BaseGraphBackend,
@@ -452,7 +456,13 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             stream=self._capture_stream,
             auto_dispatch_capture=True,
         ):
-            out = forward_fn()
+            with super_kernel_capture_scope():
+                out = forward_fn()
+
+        if optimize_super_kernel(graph):
+            logger.info_once(
+                "Super kernel optimization is enabled for decode NPU graph capture."
+            )
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out

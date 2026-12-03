@@ -1288,6 +1288,14 @@ class Envs:
     # Ascend NPU
     # ===================================================================
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
+    # Fuse the static kernels compiled for the decode graph into Super
+    # Kernels after NPUGraph capture. Requires STATIC_KERNEL, torch.compile,
+    # decode graph capture, and --moe-a2a-backend none.
+    SGLANG_NPU_ENABLE_SUPER_KERNEL = EnvBool(False)
+    # Super Kernel fusion range: full_model, decoder, attention, or moe.
+    # Named module scopes apply to Qwen3.5 only; full_model mirrors
+    # vLLM-ascend and fuses every eligible op in the captured graph.
+    SGLANG_NPU_SUPER_KERNEL_SCOPE = EnvStr("full_model")
     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
     # Requantize plain block-FP8 (fp32-scale) checkpoints to MXFP8 at load
     # time for arch35 (Ascend 950) Linear and MoE MXFP8 GEMMs. Disabled keeps

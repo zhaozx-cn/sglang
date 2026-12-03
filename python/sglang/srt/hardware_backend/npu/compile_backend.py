@@ -6,9 +6,22 @@ from importlib import import_module
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.hardware_backend.npu.super_kernel import (
+    super_kernel_compile_options,
+    validate_super_kernel_config,
+)
 
 
-def validate_npugraph_ex_config(*, enable_compile, graph_enabled, world_size):
+def validate_npugraph_ex_config(
+    *, enable_compile, graph_enabled, world_size, moe_a2a_backend="none"
+):
+    validate_super_kernel_config(
+        enable_compile=enable_compile,
+        graph_enabled=graph_enabled,
+        world_size=world_size,
+        moe_a2a_backend=moe_a2a_backend,
+    )
+
     if not envs.SGLANG_NPU_ENABLE_STATIC_KERNEL.get():
         return
     if not enable_compile:
@@ -26,7 +39,7 @@ def validate_npugraph_ex_config(*, enable_compile, graph_enabled, world_size):
         )
 
 
-def get_npugraph_ex_backend():
+def get_npugraph_ex_backend(*, decode: bool = True):
     import npugraph_ex
 
     # torch_npu distributions ship either the standalone config or the older
@@ -47,14 +60,22 @@ def get_npugraph_ex_backend():
         process_options = config_module._process_kwargs_options
 
     config = npugraph_ex.CompilerConfig()
+    # Static kernels and Super Kernel are decode-only in SGLang: prefill pieces
+    # and prefill captures keep their eager kernels.
+    static_kernel = decode and envs.SGLANG_NPU_ENABLE_STATIC_KERNEL.get()
     options = {
         # NPUGraphRunner owns capture/replay; nested backend replay is invalid.
         "force_eager": True,
         "inplace_pass": False,
         "clone_input": False,
         "clone_output": False,
-        "static_kernel_compile": envs.SGLANG_NPU_ENABLE_STATIC_KERNEL.get(),
+        "static_kernel_compile": static_kernel,
     }
+    # Super Kernel is a property of the static-kernel binaries. Passing the
+    # option here keeps the static-kernel cache key aligned with the fusion
+    # configuration; the actual fusion runs on the captured NPUGraph.
+    if decode:
+        options.update(super_kernel_compile_options())
     process_options(config, {"options": options})
     torch.npu.set_compile_mode(jit_compile=False)
     return npugraph_ex.get_npu_backend(compiler_config=config)

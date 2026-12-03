@@ -47,7 +47,7 @@ class NPUGraphExAdaptor(CompilerInterface):
         )
 
         try:
-            backend = get_npugraph_ex_backend()
+            backend = get_npugraph_ex_backend(decode=False)
             if graph_returns_tuple(graph):
                 compiled = backend(graph, example_inputs)
             else:
