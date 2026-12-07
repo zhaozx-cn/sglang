@@ -20,7 +20,7 @@
 
 import logging
 from contextlib import nullcontext
-from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterable, List, Optional, Tuple, TYPE_CHECKING, Union
 
 import torch
 import torch.nn.functional as F
@@ -131,6 +131,11 @@ from sglang.srt.utils import (
 _SGLANG_EXPERIMENTAL_LORA_OPTI = envs.SGLANG_EXPERIMENTAL_LORA_OPTI.get()
 
 logger = logging.getLogger(__name__)
+
+if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.moe.dual_stream import (
+        FineGrainedMoEDualStream,
+    )
 
 _is_cuda = is_cuda()
 _is_cpu = is_cpu()
@@ -447,23 +452,29 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # Fine-grained Ascend dual stream: split the dense shared expert into
         # Cube/Vector stages and overlap each with a routed stage that uses the
         # other unit (see hardware_backend/npu/moe/dual_stream.py). Stream and
-        # event based, so the same path runs eagerly and under graph replay.
+        # event based, so the same schedule runs eagerly and under prefill
+        # graph replay.
+        #
+        # SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM is prefill only: Super Kernel
+        # fuses the captured decode graph, and a graph-wide fusion pass cannot
+        # consume a schedule that issues stages on an auxiliary stream. Decode
+        # therefore keeps the sequential shared-expert path. It wins when the
+        # legacy switch is set too, so a config carrying both cannot silently
+        # bring back the decode overlap.
         self._npu_dual_stream = None
-        if (
-            _is_npu
-            and self.shared_expert is not None
-            and (
-                envs.SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM.get()
-                # Keep the legacy qwen2-MoE opt-in working; it used to overlap
-                # only under graph capture, the new schedule also runs eager.
-                or envs.SGLANG_NPU_USE_MULTI_STREAM.get()
-            )
-        ):
-            from sglang.srt.hardware_backend.npu.moe.dual_stream import (
-                FineGrainedMoEDualStream,
-            )
+        self._npu_dual_stream_prefill_only = False
+        if _is_npu and self.shared_expert is not None:
+            fine_grained = envs.SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM.get()
+            # Keep the legacy qwen2-MoE opt-in working; it used to overlap only
+            # under graph capture, the new schedule also runs eager.
+            legacy_multi_stream = envs.SGLANG_NPU_USE_MULTI_STREAM.get()
+            if fine_grained or legacy_multi_stream:
+                from sglang.srt.hardware_backend.npu.moe.dual_stream import (
+                    FineGrainedMoEDualStream,
+                )
 
-            self._npu_dual_stream = FineGrainedMoEDualStream()
+                self._npu_dual_stream = FineGrainedMoEDualStream()
+                self._npu_dual_stream_prefill_only = fine_grained
 
     def get_moe_weights(self):
         return [
@@ -610,6 +621,28 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     # ------------------------------------------------------------------
     # Fine-grained NPU shared-expert stages (npu/moe/dual_stream.py)
     # ------------------------------------------------------------------
+    def _npu_dual_stream_for_batch(
+        self, forward_batch: Optional[ForwardBatch]
+    ) -> Optional["FineGrainedMoEDualStream"]:
+        """Fine-grained schedule to use for this forward, if any.
+
+        SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM only overlaps prefill; decode
+        runs the sequential shared-expert path so Super Kernel can fuse the
+        captured decode graph (see __init__). Prefill covers the eager path and
+        the captured tc_piecewise prefill graph. The legacy
+        SGLANG_NPU_USE_MULTI_STREAM opt-in keeps overlapping in every phase,
+        unless the fine-grained switch is set too.
+        """
+        dual = self._npu_dual_stream
+        if dual is None or not self._npu_dual_stream_prefill_only:
+            return dual
+        if (
+            forward_batch is not None
+            and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
+        ):
+            return dual
+        return None
+
     @staticmethod
     def _npu_prepare_overlap_input(
         layer: torch.nn.Module, hidden_states: Union[torch.Tensor, Tuple]
@@ -685,6 +718,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self,
         hidden_states: torch.Tensor,
         *,
+        dual: "FineGrainedMoEDualStream",
         use_fused_gate: bool = False,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Overlap the routed experts with a finely split shared expert.
@@ -698,10 +732,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         Runs in eager mode and inside graph capture alike: the schedule uses
         only streams and events, never host synchronization or data-dependent
-        branches.
+        branches. ``dual`` is the stream resolved for this forward, see
+        :meth:`_npu_dual_stream_for_batch`.
         """
-        assert self._npu_dual_stream is not None
-        dual = self._npu_dual_stream
         milestones = dual.new_milestones()
 
         prepared = dual.prepare_input(
@@ -757,8 +790,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
 
         # Fine-grained Ascend dual stream. It is stream/event based, so the
         # same schedule runs eagerly and under graph replay: the shared expert
-        # no longer needs to be gated on cuda-graph mode.
-        npu_dual_stream = self._npu_dual_stream
+        # no longer needs to be gated on cuda-graph mode. The fine-grained
+        # opt-in is prefill only (see _npu_dual_stream_for_batch).
+        npu_dual_stream = self._npu_dual_stream_for_batch(forward_batch)
         enable_cuda_shared_overlap = (
             _is_cuda
             and envs.SGLANG_ENABLE_QWEN_DEEPEP_SHARED_OVERLAP.get()
@@ -1070,6 +1104,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not use_intel_amx_backend(self.shared_expert_gate)
             and not is_npu()
         )
+        # Fine-grained dual stream is prefill only when opted in through the
+        # fine-grained env var (see _npu_dual_stream_for_batch).
+        npu_dual_stream = self._npu_dual_stream_for_batch(forward_batch)
 
         if hidden_states.shape[0] == 0:
             # M=0 guard for idle DP ranks: skip shared_experts and gate
@@ -1079,7 +1116,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             topk_output = self.topk.empty_topk_output(hidden_states.device)
             final_hidden_states = self.experts(hidden_states, topk_output)
         elif (
-            self._npu_dual_stream is not None
+            npu_dual_stream is not None
             and not defer_finalize
             and not torch.compiler.is_compiling()
             # Paged experts run as an eager break, which must end the segment on
@@ -1090,6 +1127,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         ):
             final_hidden_states, shared_output = self._forward_npu_dual_stream(
                 hidden_states,
+                dual=npu_dual_stream,
                 use_fused_gate=use_fused_gate,
             )
         elif (

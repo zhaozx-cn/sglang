@@ -1307,7 +1307,10 @@ class Envs:
     # Fine-grained shared-expert / routed-MoE dual stream: overlap the shared
     # MLP stages (Gate-Up / activation / Down) with routed stages that use the
     # other Ascend unit. Used by Kimi-K3 (AG/MLP/RS vs routed front/dispatch/
-    # GEMM) and Qwen2-MoE (in eager mode and under graph replay).
+    # GEMM) and by the Qwen2-MoE-style blocks (Qwen3-Next / Qwen3.5) in
+    # prefill, eager and under prefill graph replay. Their schedule is prefill
+    # only: Super Kernel fuses the captured decode graph, which cannot consume
+    # auxiliary-stream stages.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
     SGLANG_NPU_USE_MLAPO = EnvBool(False)
     # Fuse grouped Kimi-K3 SiTU with valid-row MXFP8 quantization before GMM2.
