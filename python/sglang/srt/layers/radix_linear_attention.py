@@ -98,7 +98,13 @@ class RadixLinearAttention(nn.Module):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        z: Optional[torch.Tensor] = None,
+        output_norm: Optional[nn.Module] = None,
     ) -> torch.Tensor:
+        # A backend may fuse the layer's gated output norm into its kernel and
+        # report that back here; anything that does not set it gets the norm
+        # applied by the model layer as usual.
+        self.output_norm_fused = False
         is_extend = forward_batch.forward_mode.is_extend()
         # tc_piecewise makes this attention a custom-op split point, so the
         # GDN core always stays out of the captured pieces.
@@ -172,12 +178,18 @@ class RadixLinearAttention(nn.Module):
             )
             return output
 
+        # Only the NPU GDN backend consumes the gate and the output norm; other
+        # platforms pass them as absent so their backends keep their signatures.
+        norm_kwargs = {}
+        if z is not None:
+            norm_kwargs = {"z": z, "output_norm": output_norm}
         return get_attn_backend().forward(
             layer=self,
             forward_batch=forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+            **norm_kwargs,
         )
 
     def run_prefill_piecewise_attention(self, mixed_qkv, a, b, output) -> None:

@@ -583,11 +583,17 @@ class Qwen3GatedDeltaNet(nn.Module):
                 lambda x: x.reshape(x.shape[0], -1), (query, key, value)
             )
             mixed_qkv = torch.cat((query, key, value), dim=-1)
+        # The NPU GDN backend can fuse the gated output norm into its decode
+        # kernel, which needs the gate and the norm module at call time.
+        attn_kwargs = {}
+        if _is_npu and z is not None:
+            attn_kwargs = {"z": z, "output_norm": self.norm}
         core_attn_out = self.attn(
             forward_batch,
             mixed_qkv=mixed_qkv,
             a=a,
             b=b,
+            **attn_kwargs,
         )
 
         z_shape_og = z.shape
@@ -601,7 +607,8 @@ class Qwen3GatedDeltaNet(nn.Module):
             core_attn_out_pad[: core_attn_out.shape[0], :] = core_attn_out
             core_attn_out = core_attn_out_pad
 
-        core_attn_out = self.norm(core_attn_out, z)
+        if not getattr(self.attn, "output_norm_fused", False):
+            core_attn_out = self.norm(core_attn_out, z)
         core_attn_out = core_attn_out.reshape(z_shape_og)
         core_attn_out = core_attn_out.reshape(*core_attn_out.shape[:-2], -1)
 

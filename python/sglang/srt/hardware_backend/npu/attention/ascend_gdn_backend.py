@@ -7,6 +7,17 @@ from sgl_kernel_npu.operators.attention.gdn import (
     recurrent_gated_delta_rule,
 )
 
+try:
+    # Only newer sgl-kernel-npu wheels carry the fused decode operator. Keep the
+    # rest of the backend importable with an older wheel installed.
+    from sgl_kernel_npu.operators.attention.gdn import (
+        mega_gdn_decode,
+        mega_gdn_decode_state_ok,
+    )
+except ImportError:  # pragma: no cover - depends on the installed wheel
+    mega_gdn_decode = None
+    mega_gdn_decode_state_ok = None
+
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
@@ -18,6 +29,17 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
+
+# Geometry accepted by the fused MegaGdnDecode operator. It packs Q, K and V
+# into one padded width, runs a four-tap causal convolution over it and normalizes
+# every 128-wide value head, so all three head widths must be 128.
+MEGA_GDN_HEAD_DIM = 128
+MEGA_GDN_CONV_STATE_LEN = 3
+MEGA_GDN_CONV_TAPS = MEGA_GDN_CONV_STATE_LEN + 1
+MEGA_GDN_MAX_BATCH = 32
+MEGA_GDN_MAX_V_HEADS_PER_K = 4
+MEGA_GDN_NORM_EPS = 1e-6
+MEGA_GDN_ACTIVATIONS = ("silu", "swish")
 
 
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
@@ -173,6 +195,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         mixed_qkv: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
         a: torch.Tensor,
         b: torch.Tensor,
+        z: Optional[torch.Tensor] = None,
+        output_norm: Optional[torch.nn.Module] = None,
         **kwargs,
     ):
         layer_cache = self.state_layer_cache(layer.layer_id)
@@ -182,6 +206,28 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         cache_indices = self.forward_metadata.mamba_cache_indices
 
         assert isinstance(mixed_qkv, torch.Tensor)
+        # The fused step applies the gated output norm itself, so the model layer
+        # must know whether this call already normalized its result. Reset first:
+        # every path that does not set it back to True leaves the norm outside.
+        layer.output_norm_fused = False
+        if z is not None and output_norm is not None:
+            fused_out = self._mega_gdn_decode(
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                z=z,
+                a=a,
+                b=b,
+                output_norm=output_norm,
+                conv_states=conv_states,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+            )
+            if fused_out is not None:
+                self._track_mamba_state_decode(
+                    forward_batch, conv_states, ssm_states, cache_indices
+                )
+                return fused_out
+
         mixed_qkv = torch.ops.npu.causal_conv1d(
             mixed_qkv,
             self._get_conv_weights_t(layer),
@@ -237,6 +283,133 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             forward_batch, conv_states, ssm_states, cache_indices
         )
         return core_attn_out
+
+    def _mega_gdn_decode(
+        self,
+        *,
+        layer: RadixLinearAttention,
+        mixed_qkv: torch.Tensor,
+        z: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        output_norm: torch.nn.Module,
+        conv_states: torch.Tensor,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """Run the fused decode step, or return None to take the unfused path.
+
+        Only host metadata is inspected, so the decision never synchronizes a
+        device tensor. The operator fuses the causal convolution, the gating, the
+        recurrent update and the gated output norm, which is why the caller must
+        skip its own ``output_norm`` when this returns a tensor.
+        """
+        if not envs.SGLANG_NPU_GDN_MEGA_DECODE.get():
+            return None
+        if mega_gdn_decode is None or mega_gdn_decode_state_ok is None:
+            return None
+        batch, channels = mixed_qkv.shape
+        num_k_heads, num_v_heads = layer.num_k_heads, layer.num_v_heads
+        if (
+            not 1 <= batch <= MEGA_GDN_MAX_BATCH
+            or layer.num_q_heads != num_k_heads
+            or layer.head_q_dim != MEGA_GDN_HEAD_DIM
+            or layer.head_k_dim != MEGA_GDN_HEAD_DIM
+            or layer.head_v_dim != MEGA_GDN_HEAD_DIM
+            or num_k_heads not in (1, 2, 4, 8, 16)
+            or num_v_heads % num_k_heads != 0
+            or not 1 <= num_v_heads // num_k_heads <= MEGA_GDN_MAX_V_HEADS_PER_K
+            or channels != (2 * num_k_heads + num_v_heads) * MEGA_GDN_HEAD_DIM
+        ):
+            return None
+        if layer.bias is not None or layer.activation not in MEGA_GDN_ACTIVATIONS:
+            return None
+        # The operator always applies a gated RMSNorm with weight 1e-6 epsilon
+        # applied before the gate, so anything else must stay on the unfused path.
+        if (
+            output_norm.weight.shape != (MEGA_GDN_HEAD_DIM,)
+            or output_norm.eps != MEGA_GDN_NORM_EPS
+            or not output_norm.norm_before_gate
+            or output_norm.group_size is not None
+            or getattr(output_norm, "activation", "silu") not in MEGA_GDN_ACTIVATIONS
+        ):
+            return None
+        if (
+            z.shape != (batch, num_v_heads, MEGA_GDN_HEAD_DIM)
+            or b.shape != (batch, num_v_heads)
+            or a.shape != b.shape
+        ):
+            return None
+        conv_weights = self._get_conv_weights_t(layer)
+        if conv_weights.shape != (MEGA_GDN_CONV_TAPS, channels):
+            return None
+        if (
+            conv_states.dim() != 3
+            or conv_states.shape[1] != MEGA_GDN_CONV_STATE_LEN
+            or conv_states.shape[2] != channels
+            or ssm_states.shape
+            != (
+                conv_states.shape[0],
+                num_v_heads,
+                MEGA_GDN_HEAD_DIM,
+                MEGA_GDN_HEAD_DIM,
+            )
+        ):
+            return None
+        if conv_states.dtype != torch.bfloat16 or ssm_states.dtype != torch.float32:
+            return None
+        activations = (mixed_qkv, z, a, b, conv_weights, output_norm.weight)
+        if any(t.dtype != torch.bfloat16 for t in activations):
+            return None
+        if layer.A_log.dtype != torch.float32 or layer.dt_bias.dtype != torch.float32:
+            return None
+        if (
+            layer.A_log.shape != (num_v_heads,)
+            or layer.dt_bias.shape != (num_v_heads,)
+        ):
+            return None
+        # The plain entry gathers state through the tensor itself, so it needs
+        # dense inputs; the strided entries walk slot rows instead.
+        if any(not t.is_contiguous() for t in activations):
+            return None
+        device = mixed_qkv.device
+        if any(
+            t.device != device
+            for t in (
+                *activations,
+                layer.A_log,
+                layer.dt_bias,
+                conv_states,
+                ssm_states,
+                cache_indices,
+            )
+        ):
+            return None
+        if not mega_gdn_decode_state_ok(batch, conv_states, ssm_states):
+            return None
+        state_indices = cache_indices.reshape(-1)[:batch].to(torch.int32).contiguous()
+        if state_indices.numel() < batch:
+            return None
+
+        _, core_attn_out = mega_gdn_decode(
+            mixed_qkv,
+            z,
+            b,
+            a,
+            conv_weights,
+            conv_states,
+            layer.A_log,
+            layer.dt_bias,
+            ssm_states,
+            state_indices,
+            state_indices,
+            output_norm.weight,
+            # The mamba pool keeps the recurrent state as [slot, nv, value, key].
+            fla_ssm_state_layout=False,
+        )
+        layer.output_norm_fused = True
+        # Match the shape every other decode path returns: [1, tokens, nv, dv].
+        return core_attn_out.unsqueeze(0)
 
     def _decode_recurrent_kernel(
         self,
@@ -295,9 +468,14 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         mixed_qkv: Union[torch.Tensor, Tuple[torch.Tensor, ...]],
         a: torch.Tensor,
         b: torch.Tensor,
+        z: Optional[torch.Tensor] = None,
+        output_norm: Optional[torch.nn.Module] = None,
         **kwargs,
     ):
         assert isinstance(mixed_qkv, torch.Tensor)
+        # Only the decode path fuses the gated output norm. Extend always hands
+        # back an unnormalized core output, so clear any flag a decode left.
+        layer.output_norm_fused = False
         seq_len = mixed_qkv.shape[0]
         is_target_verify = forward_batch.forward_mode.is_target_verify()
         forward_metadata = self.forward_metadata
