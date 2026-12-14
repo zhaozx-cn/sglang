@@ -1,3 +1,4 @@
+import os
 from typing import Optional, Tuple, Union
 
 import torch
@@ -40,6 +41,10 @@ MEGA_GDN_MAX_BATCH = 32
 MEGA_GDN_MAX_V_HEADS_PER_K = 4
 MEGA_GDN_NORM_EPS = 1e-6
 MEGA_GDN_ACTIVATIONS = ("silu", "swish")
+
+# Temporary diagnostics for the fused MegaGdnDecode path: each distinct skip
+# reason and the first successful use are printed once per process.
+_MEGA_GDN_REPORTED = set()
 
 
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
@@ -227,6 +232,14 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     forward_batch, conv_states, ssm_states, cache_indices
                 )
                 return fused_out
+        elif "no_z_or_norm" not in _MEGA_GDN_REPORTED:
+            _MEGA_GDN_REPORTED.add("no_z_or_norm")
+            print(
+                f"[MEGA_GDN] layer {layer.layer_id}: z/output_norm not provided "
+                f"(z is None: {z is None}, output_norm is None: {output_norm is None}); "
+                "the model layer is not passing the gate to the NPU backend",
+                flush=True,
+            )
 
         mixed_qkv = torch.ops.npu.causal_conv1d(
             mixed_qkv,
@@ -304,92 +317,164 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         recurrent update and the gated output norm, which is why the caller must
         skip its own ``output_norm`` when this returns a tensor.
         """
+
+        # Temporary diagnostics: report each distinct reason once, so a debug
+        # run does not flood the log from every layer and every decode step.
+        def _skip(reason):
+            if reason not in _MEGA_GDN_REPORTED:
+                _MEGA_GDN_REPORTED.add(reason)
+                print(
+                    f"[MEGA_GDN] layer {layer.layer_id} skipped: {reason}",
+                    flush=True,
+                )
+            return None
+
+        def _has_native(name):
+            try:
+                return hasattr(torch.ops.npu, name)
+            except Exception:
+                return False
+
         if not envs.SGLANG_NPU_GDN_MEGA_DECODE.get():
-            return None
+            return _skip(
+                "SGLANG_NPU_GDN_MEGA_DECODE is not enabled "
+                f"(os.environ={os.environ.get('SGLANG_NPU_GDN_MEGA_DECODE')!r})"
+            )
         if mega_gdn_decode is None or mega_gdn_decode_state_ok is None:
-            return None
+            return _skip(
+                "installed sgl_kernel_npu has no mega_gdn_decode operator "
+                "(rebuild/reinstall the sgl-kernel-npu wheel with --ops mega_gdn_decode)"
+            )
         batch, channels = mixed_qkv.shape
         num_k_heads, num_v_heads = layer.num_k_heads, layer.num_v_heads
-        if (
-            not 1 <= batch <= MEGA_GDN_MAX_BATCH
-            or layer.num_q_heads != num_k_heads
-            or layer.head_q_dim != MEGA_GDN_HEAD_DIM
-            or layer.head_k_dim != MEGA_GDN_HEAD_DIM
-            or layer.head_v_dim != MEGA_GDN_HEAD_DIM
-            or num_k_heads not in (1, 2, 4, 8, 16)
-            or num_v_heads % num_k_heads != 0
-            or not 1 <= num_v_heads // num_k_heads <= MEGA_GDN_MAX_V_HEADS_PER_K
-            or channels != (2 * num_k_heads + num_v_heads) * MEGA_GDN_HEAD_DIM
-        ):
-            return None
-        if layer.bias is not None or layer.activation not in MEGA_GDN_ACTIVATIONS:
-            return None
+        if not 1 <= batch <= MEGA_GDN_MAX_BATCH:
+            return _skip(f"batch {batch} outside 1..{MEGA_GDN_MAX_BATCH}")
+        if layer.num_q_heads != num_k_heads:
+            return _skip(
+                f"num_q_heads {layer.num_q_heads} != num_k_heads {num_k_heads}"
+            )
+        if layer.head_q_dim != MEGA_GDN_HEAD_DIM:
+            return _skip(f"head_q_dim {layer.head_q_dim} != {MEGA_GDN_HEAD_DIM}")
+        if layer.head_k_dim != MEGA_GDN_HEAD_DIM:
+            return _skip(f"head_k_dim {layer.head_k_dim} != {MEGA_GDN_HEAD_DIM}")
+        if layer.head_v_dim != MEGA_GDN_HEAD_DIM:
+            return _skip(f"head_v_dim {layer.head_v_dim} != {MEGA_GDN_HEAD_DIM}")
+        if num_k_heads not in (1, 2, 4, 8, 16):
+            return _skip(f"num_k_heads {num_k_heads} not in (1, 2, 4, 8, 16)")
+        if num_v_heads % num_k_heads != 0:
+            return _skip(
+                f"num_v_heads {num_v_heads} is not a multiple of num_k_heads {num_k_heads}"
+            )
+        if not 1 <= num_v_heads // num_k_heads <= MEGA_GDN_MAX_V_HEADS_PER_K:
+            return _skip(
+                f"value heads per key head {num_v_heads // num_k_heads} outside 1.."
+                f"{MEGA_GDN_MAX_V_HEADS_PER_K}"
+            )
+        expected_channels = (2 * num_k_heads + num_v_heads) * MEGA_GDN_HEAD_DIM
+        if channels != expected_channels:
+            return _skip(f"packed width {channels} != expected {expected_channels}")
+        if layer.bias is not None:
+            return _skip("conv1d bias is not None")
+        if layer.activation not in MEGA_GDN_ACTIVATIONS:
+            return _skip(
+                f"activation {layer.activation!r} not in {MEGA_GDN_ACTIVATIONS}"
+            )
         # The operator always applies a gated RMSNorm with weight 1e-6 epsilon
         # applied before the gate, so anything else must stay on the unfused path.
-        if (
-            output_norm.weight.shape != (MEGA_GDN_HEAD_DIM,)
-            or output_norm.eps != MEGA_GDN_NORM_EPS
-            or not output_norm.norm_before_gate
-            or output_norm.group_size is not None
-            or getattr(output_norm, "activation", "silu") not in MEGA_GDN_ACTIVATIONS
-        ):
-            return None
-        if (
-            z.shape != (batch, num_v_heads, MEGA_GDN_HEAD_DIM)
-            or b.shape != (batch, num_v_heads)
-            or a.shape != b.shape
-        ):
-            return None
+        if output_norm.weight.shape != (MEGA_GDN_HEAD_DIM,):
+            return _skip(f"norm weight shape {tuple(output_norm.weight.shape)}")
+        if output_norm.eps != MEGA_GDN_NORM_EPS:
+            return _skip(f"norm eps {output_norm.eps} != {MEGA_GDN_NORM_EPS}")
+        if not output_norm.norm_before_gate:
+            return _skip("norm is not norm_before_gate")
+        if output_norm.group_size is not None:
+            return _skip(f"norm group_size {output_norm.group_size} is not None")
+        norm_activation = getattr(output_norm, "activation", "silu")
+        if norm_activation not in MEGA_GDN_ACTIVATIONS:
+            return _skip(f"norm activation {norm_activation!r}")
+        if z.shape != (batch, num_v_heads, MEGA_GDN_HEAD_DIM):
+            return _skip(f"z shape {tuple(z.shape)}")
+        if b.shape != (batch, num_v_heads):
+            return _skip(f"b shape {tuple(b.shape)}")
+        if a.shape != b.shape:
+            return _skip(f"a shape {tuple(a.shape)} != b shape {tuple(b.shape)}")
         conv_weights = self._get_conv_weights_t(layer)
         if conv_weights.shape != (MEGA_GDN_CONV_TAPS, channels):
-            return None
-        if (
-            conv_states.dim() != 3
-            or conv_states.shape[1] != MEGA_GDN_CONV_STATE_LEN
-            or conv_states.shape[2] != channels
-            or ssm_states.shape
-            != (
-                conv_states.shape[0],
-                num_v_heads,
-                MEGA_GDN_HEAD_DIM,
-                MEGA_GDN_HEAD_DIM,
+            return _skip(f"conv_weights shape {tuple(conv_weights.shape)}")
+        if conv_states.dim() != 3:
+            return _skip(f"conv_states dim {conv_states.dim()} != 3")
+        if conv_states.shape[1] != MEGA_GDN_CONV_STATE_LEN:
+            return _skip(
+                f"conv window {conv_states.shape[1]} != {MEGA_GDN_CONV_STATE_LEN}"
             )
-        ):
-            return None
-        if conv_states.dtype != torch.bfloat16 or ssm_states.dtype != torch.float32:
-            return None
-        activations = (mixed_qkv, z, a, b, conv_weights, output_norm.weight)
-        if any(t.dtype != torch.bfloat16 for t in activations):
-            return None
-        if layer.A_log.dtype != torch.float32 or layer.dt_bias.dtype != torch.float32:
-            return None
-        if (
-            layer.A_log.shape != (num_v_heads,)
-            or layer.dt_bias.shape != (num_v_heads,)
-        ):
-            return None
+        if conv_states.shape[2] != channels:
+            return _skip(f"conv_states width {conv_states.shape[2]} != {channels}")
+        expected_ssm = (
+            conv_states.shape[0],
+            num_v_heads,
+            MEGA_GDN_HEAD_DIM,
+            MEGA_GDN_HEAD_DIM,
+        )
+        if ssm_states.shape != expected_ssm:
+            return _skip(
+                f"ssm_states shape {tuple(ssm_states.shape)} != {expected_ssm}"
+            )
+        if conv_states.dtype != torch.bfloat16:
+            return _skip(f"conv_states dtype {conv_states.dtype}")
+        if ssm_states.dtype != torch.float32:
+            return _skip(f"ssm_states dtype {ssm_states.dtype}")
+        names_and_tensors = (
+            ("mixed_qkv", mixed_qkv),
+            ("z", z),
+            ("a", a),
+            ("b", b),
+            ("conv_weights", conv_weights),
+            ("norm_weight", output_norm.weight),
+        )
+        for name, tensor in names_and_tensors:
+            if tensor.dtype != torch.bfloat16:
+                return _skip(f"{name} dtype {tensor.dtype}")
+        if layer.A_log.dtype != torch.float32:
+            return _skip(f"A_log dtype {layer.A_log.dtype}")
+        if layer.dt_bias.dtype != torch.float32:
+            return _skip(f"dt_bias dtype {layer.dt_bias.dtype}")
+        if layer.A_log.shape != (num_v_heads,):
+            return _skip(f"A_log shape {tuple(layer.A_log.shape)}")
+        if layer.dt_bias.shape != (num_v_heads,):
+            return _skip(f"dt_bias shape {tuple(layer.dt_bias.shape)}")
         # The plain entry gathers state through the tensor itself, so it needs
         # dense inputs; the strided entries walk slot rows instead.
-        if any(not t.is_contiguous() for t in activations):
-            return None
+        for name, tensor in names_and_tensors:
+            if not tensor.is_contiguous():
+                return _skip(f"{name} is not contiguous")
         device = mixed_qkv.device
-        if any(
-            t.device != device
-            for t in (
-                *activations,
-                layer.A_log,
-                layer.dt_bias,
-                conv_states,
-                ssm_states,
-                cache_indices,
-            )
+        for name, tensor in (
+            *names_and_tensors,
+            ("A_log", layer.A_log),
+            ("dt_bias", layer.dt_bias),
+            ("conv_states", conv_states),
+            ("ssm_states", ssm_states),
+            ("cache_indices", cache_indices),
         ):
-            return None
+            if tensor.device != device:
+                return _skip(f"{name} device {tensor.device} != {device}")
         if not mega_gdn_decode_state_ok(batch, conv_states, ssm_states):
-            return None
+            return _skip(
+                "state layout unsupported: "
+                f"conv_states shape={tuple(conv_states.shape)} "
+                f"stride0={conv_states.stride(0)} "
+                f"contiguous={conv_states.is_contiguous()}; "
+                f"ssm_states shape={tuple(ssm_states.shape)} "
+                f"stride0={ssm_states.stride(0)} "
+                f"contiguous={ssm_states.is_contiguous()}; "
+                f"strided_batch={_has_native('mega_gdn_decode_strided_batch')}; "
+                f"strided={_has_native('mega_gdn_decode_strided')}"
+            )
         state_indices = cache_indices.reshape(-1)[:batch].to(torch.int32).contiguous()
         if state_indices.numel() < batch:
-            return None
+            return _skip(
+                f"cache_indices has {state_indices.numel()} slots < batch {batch}"
+            )
 
         _, core_attn_out = mega_gdn_decode(
             mixed_qkv,
@@ -408,6 +493,13 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             fla_ssm_state_layout=False,
         )
         layer.output_norm_fused = True
+        if "used" not in _MEGA_GDN_REPORTED:
+            _MEGA_GDN_REPORTED.add("used")
+            print(
+                f"[MEGA_GDN] using fused mega_gdn_decode on layer {layer.layer_id}, "
+                f"batch={batch}, nk={num_k_heads}, nv={num_v_heads}",
+                flush=True,
+            )
         # Match the shape every other decode path returns: [1, tokens, nv, dv].
         return core_attn_out.unsqueeze(0)
 
