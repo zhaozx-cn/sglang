@@ -297,6 +297,29 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         )
         return core_attn_out
 
+    def _get_mega_gdn_fp32_param(
+        self, layer: RadixLinearAttention, name: str
+    ) -> torch.Tensor:
+        """Return an FP32 view of a per-head decay parameter for the fused op.
+
+        The model keeps ``dt_bias`` in the activation dtype (BF16 for a BF16
+        checkpoint) while the operator runs its decay math in FP32. BF16 -> FP32
+        is exact, so pass a cached copy instead of loosening the operator
+        contract. Rebuild the copy if the parameter is reloaded in place.
+        """
+        param = getattr(layer, name)
+        if param.dtype == torch.float32:
+            return param
+        cache_attr = f"_mega_gdn_{name}_fp32"
+        key_attr = f"_mega_gdn_{name}_fp32_key"
+        key = (id(param), param._version)
+        cached = getattr(layer, cache_attr, None)
+        if cached is None or getattr(layer, key_attr, None) != key:
+            cached = param.detach().to(torch.float32).contiguous()
+            setattr(layer, cache_attr, cached)
+            setattr(layer, key_attr, key)
+        return cached
+
     def _mega_gdn_decode(
         self,
         *,
@@ -434,14 +457,16 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         for name, tensor in names_and_tensors:
             if tensor.dtype != torch.bfloat16:
                 return _skip(f"{name} dtype {tensor.dtype}")
-        if layer.A_log.dtype != torch.float32:
-            return _skip(f"A_log dtype {layer.A_log.dtype}")
-        if layer.dt_bias.dtype != torch.float32:
-            return _skip(f"dt_bias dtype {layer.dt_bias.dtype}")
-        if layer.A_log.shape != (num_v_heads,):
-            return _skip(f"A_log shape {tuple(layer.A_log.shape)}")
-        if layer.dt_bias.shape != (num_v_heads,):
-            return _skip(f"dt_bias shape {tuple(layer.dt_bias.shape)}")
+        for name, param in (("A_log", layer.A_log), ("dt_bias", layer.dt_bias)):
+            if param.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+                return _skip(f"{name} dtype {param.dtype} is not a float type")
+            if param.shape != (num_v_heads,):
+                return _skip(f"{name} shape {tuple(param.shape)}")
+        # dt_bias is kept in the activation dtype by the model; the operator's
+        # decay math is FP32. Cast an exact FP32 copy instead of changing the
+        # operator contract.
+        a_log = self._get_mega_gdn_fp32_param(layer, "A_log")
+        dt_bias = self._get_mega_gdn_fp32_param(layer, "dt_bias")
         # The plain entry gathers state through the tensor itself, so it needs
         # dense inputs; the strided entries walk slot rows instead.
         for name, tensor in names_and_tensors:
@@ -450,8 +475,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         device = mixed_qkv.device
         for name, tensor in (
             *names_and_tensors,
-            ("A_log", layer.A_log),
-            ("dt_bias", layer.dt_bias),
+            ("A_log", a_log),
+            ("dt_bias", dt_bias),
             ("conv_states", conv_states),
             ("ssm_states", ssm_states),
             ("cache_indices", cache_indices),
@@ -483,8 +508,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             a,
             conv_weights,
             conv_states,
-            layer.A_log,
-            layer.dt_bias,
+            a_log,
+            dt_bias,
             ssm_states,
             state_indices,
             state_indices,
