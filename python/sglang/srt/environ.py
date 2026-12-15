@@ -1349,12 +1349,11 @@ class Envs:
     # Set to 0 to allow AscendAttnBackend to set needs_cpu_seq_lens to False for
     # models whose attention consumes device-resident sequence lengths only.
     SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS = EnvBool(True)
-    # Select the ops-transformer flash_attn operator for plain decode only.
-    # Prefill keeps its own default (enabled on Ascend 950 when prefill graphs
-    # are captured, or when ASCEND_USE_FA is set); this switch no longer
-    # changes the prefill path. Set to 1 to enable flash_attn decode without
-    # touching prefill, 0 to force the FIA decode path. Unset follows the
-    # prefill decision, as before.
+    # Select the ops-transformer flash_attn operator for both causal paged
+    # prefill and plain decode. Unset keeps the default: enabled on Ascend 950
+    # when prefill graphs are captured (breakable or tc_piecewise), or when
+    # ASCEND_USE_FA is set; decode follows the prefill decision. Set to 1 to
+    # force it for both phases, 0 to force the existing FIA paths.
     SGLANG_NPU_USE_FLASH_ATTN = EnvBool(None)
     # Record the flash_attn prefill launch into the breakable prefill graph.
     # Set to 0 to keep the eager attention break for A/B or debugging.

@@ -599,9 +599,9 @@ class AscendAttnBackend(AttentionBackend):
 
         self.attn_cp_size = get_parallel().attn_cp_size
 
-        # ops-transformer flash_attn operators. The prefill path follows its
-        # own default (breakable prefill graph / ASCEND_USE_FA); the
-        # SGLANG_NPU_USE_FLASH_ATTN switch now only selects the decode path.
+        # ops-transformer flash_attn operators. SGLANG_NPU_USE_FLASH_ATTN
+        # selects both phases; unset keeps the phase defaults (prefill on
+        # captured prefill graphs / ASCEND_USE_FA, decode follows prefill).
         self.flash_attn = None
         self.flash_attn_metadata = None
         want_flash_attn_prefill = self._want_flash_attn_prefill()
@@ -802,26 +802,31 @@ class AscendAttnBackend(AttentionBackend):
     def _want_flash_attn_prefill(self) -> bool:
         """Whether to try the ops-transformer flash_attn prefill path.
 
-        Enabled on Ascend 950 whenever prefill graphs are captured (the case
-        the device-only signature exists for) or when the legacy
-        ``ASCEND_USE_FA`` switch asks for a flash-attention prefill.
-        ``SGLANG_NPU_USE_FLASH_ATTN`` only selects the decode path now, so the
-        prefill decision stays exactly as it was before that switch existed.
+        ``SGLANG_NPU_USE_FLASH_ATTN`` selects flash_attn for both prefill and
+        decode: set to 1 it forces this path, set to 0 it forces FIA. Unset
+        enables prefill on Ascend 950 whenever a prefill graph is captured
+        (breakable or tc_piecewise, whose eager split-op attention runs this
+        path) or when the legacy ``ASCEND_USE_FA`` switch asks for it.
         """
         if self.use_mla or self.is_draft_worker or self.is_dllm_model:
             return False
         if self.use_quant_flash_attn:
             # QFA already owns the prefill attention on MXFP8 KV models.
             return False
-        return self.use_fa or check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+        if envs.SGLANG_NPU_USE_FLASH_ATTN.is_set():
+            return bool(envs.SGLANG_NPU_USE_FLASH_ATTN.get())
+        return (
+            self.use_fa
+            or check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE)
+            or check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+        )
 
     def _want_flash_attn_decode(self) -> bool:
         """Whether to try the ops-transformer flash_attn decode path.
 
-        ``SGLANG_NPU_USE_FLASH_ATTN`` is the decode-side switch: set to 1 it
-        enables this path without touching prefill, set to 0 it disables it
-        even when prefill flash_attn is on. Unset keeps the legacy default of
-        following the prefill decision.
+        ``SGLANG_NPU_USE_FLASH_ATTN`` selects both phases now: set to 1 it
+        enables this path, set to 0 it disables it. Unset keeps the legacy
+        default of following the prefill decision.
         """
         if self.use_mla or self.is_draft_worker or self.is_dllm_model:
             return False
