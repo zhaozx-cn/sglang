@@ -290,6 +290,21 @@ def _smallm_router_topk_output(block, hidden_states):
     return StandardTopKOutput(out[0], out[1], None)
 
 
+def _npu_dual_stream_flags(
+    fine_grained: bool,
+    legacy_multi_stream: bool,
+    enable_decode: bool,
+) -> Tuple[bool, bool]:
+    """Whether to build the fine-grained NPU dual stream, and if decode uses it.
+
+    The fine-grained switch overlaps prefill only unless decode overlap is
+    explicitly enabled through its decode opt-in. The legacy multi-stream
+    switch keeps overlapping both phases on its own.
+    """
+    enabled = fine_grained or legacy_multi_stream
+    return enabled, enabled and (legacy_multi_stream or enable_decode)
+
+
 class Qwen2MoeSparseMoeBlock(nn.Module):
     def __init__(
         self,
@@ -452,29 +467,33 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         # Fine-grained Ascend dual stream: split the dense shared expert into
         # Cube/Vector stages and overlap each with a routed stage that uses the
         # other unit (see hardware_backend/npu/moe/dual_stream.py). Stream and
-        # event based, so the same schedule runs eagerly and under prefill
-        # graph replay.
+        # event based, so the same schedule runs eagerly and under graph replay.
         #
-        # SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM is prefill only: Super Kernel
-        # fuses the captured decode graph, and a graph-wide fusion pass cannot
-        # consume a schedule that issues stages on an auxiliary stream. Decode
-        # therefore keeps the sequential shared-expert path. It wins when the
-        # legacy switch is set too, so a config carrying both cannot silently
-        # bring back the decode overlap.
+        # SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM overlaps prefill only by
+        # default: Super Kernel fuses the captured decode graph, and a
+        # graph-wide fusion pass cannot consume a schedule that issues stages on
+        # an auxiliary stream. Decode overlap is an explicit opt-in through
+        # SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM_ENABLE_DECODE; the legacy
+        # SGLANG_NPU_USE_MULTI_STREAM still overlaps both phases.
         self._npu_dual_stream = None
-        self._npu_dual_stream_prefill_only = False
+        self._npu_dual_stream_decode = False
         if _is_npu and self.shared_expert is not None:
-            fine_grained = envs.SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM.get()
             # Keep the legacy qwen2-MoE opt-in working; it used to overlap only
             # under graph capture, the new schedule also runs eager.
-            legacy_multi_stream = envs.SGLANG_NPU_USE_MULTI_STREAM.get()
-            if fine_grained or legacy_multi_stream:
+            enabled, decode_enabled = _npu_dual_stream_flags(
+                fine_grained=envs.SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM.get(),
+                legacy_multi_stream=envs.SGLANG_NPU_USE_MULTI_STREAM.get(),
+                enable_decode=(
+                    envs.SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM_ENABLE_DECODE.get()
+                ),
+            )
+            if enabled:
                 from sglang.srt.hardware_backend.npu.moe.dual_stream import (
                     FineGrainedMoEDualStream,
                 )
 
                 self._npu_dual_stream = FineGrainedMoEDualStream()
-                self._npu_dual_stream_prefill_only = fine_grained
+                self._npu_dual_stream_decode = decode_enabled
 
     def get_moe_weights(self):
         return [
@@ -626,22 +645,22 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
     ) -> Optional["FineGrainedMoEDualStream"]:
         """Fine-grained schedule to use for this forward, if any.
 
-        SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM only overlaps prefill; decode
-        runs the sequential shared-expert path so Super Kernel can fuse the
-        captured decode graph (see __init__). Prefill covers the eager path and
-        the captured tc_piecewise prefill graph. The legacy
-        SGLANG_NPU_USE_MULTI_STREAM opt-in keeps overlapping in every phase,
-        unless the fine-grained switch is set too.
+        SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM overlaps prefill, covering the
+        eager path and the captured tc_piecewise prefill graph. Decode and
+        verify keep the sequential shared-expert path so Super Kernel can fuse
+        the captured decode graph, unless decode overlap was opted into through
+        SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM_ENABLE_DECODE (or the legacy
+        SGLANG_NPU_USE_MULTI_STREAM, which enables it on its own).
         """
         dual = self._npu_dual_stream
-        if dual is None or not self._npu_dual_stream_prefill_only:
-            return dual
+        if dual is None:
+            return None
         if (
             forward_batch is not None
             and forward_batch.forward_mode.is_extend_or_draft_extend_or_mixed()
         ):
             return dual
-        return None
+        return dual if self._npu_dual_stream_decode else None
 
     @staticmethod
     def _npu_prepare_overlap_input(

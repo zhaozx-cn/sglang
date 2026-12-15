@@ -1308,10 +1308,15 @@ class Envs:
     # MLP stages (Gate-Up / activation / Down) with routed stages that use the
     # other Ascend unit. Used by Kimi-K3 (AG/MLP/RS vs routed front/dispatch/
     # GEMM) and by the Qwen2-MoE-style blocks (Qwen3-Next / Qwen3.5) in
-    # prefill, eager and under prefill graph replay. Their schedule is prefill
-    # only: Super Kernel fuses the captured decode graph, which cannot consume
-    # auxiliary-stream stages.
+    # prefill, eager and under prefill graph replay. Their schedule defaults
+    # to prefill only: Super Kernel fuses the captured decode graph, which
+    # cannot consume auxiliary-stream stages; see the decode opt-in below.
     SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM = EnvBool(False)
+    # Also run the Qwen2-MoE fine-grained dual stream in decode (and verify).
+    # Off by default because it conflicts with Super Kernel. Requires
+    # SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM; the legacy
+    # SGLANG_NPU_USE_MULTI_STREAM already enables decode overlap on its own.
+    SGLANG_NPU_FINE_GRAINED_MOE_DUAL_STREAM_ENABLE_DECODE = EnvBool(False)
     SGLANG_NPU_USE_MLAPO = EnvBool(False)
     # Fuse grouped Kimi-K3 SiTU with valid-row MXFP8 quantization before GMM2.
     # Set to 0 to restore the separate SiTU + npu_dynamic_mx_quant path.
