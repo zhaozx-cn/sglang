@@ -43,7 +43,7 @@ class CompilationConfig:
         # their per-shape cache (NPU tc_piecewise) opt in; the FX graph itself
         # is still produced by torch.compile during the compile pass.
         self.direct_replay = False
-        self.direct_callable = None
+        self.direct_callable_inputs = None
         self.compiler = compiler
         self.enable_debug_mode = enable_debug_mode
         self.split_ops = []

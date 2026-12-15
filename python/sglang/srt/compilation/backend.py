@@ -4,6 +4,7 @@
 
 
 import ast
+import inspect
 import logging
 import os
 import pprint
@@ -480,7 +481,22 @@ class SGLangBackend:
                     f.write(src)
 
         self._called = True
-        # Publish the stitched graph for backends that replay it directly and
-        # skip torch.compile's guard/cache lookup (see compile.py).
-        self.compile_config.direct_callable = self.split_gm
-        return self.split_gm
+        split_gm = self.split_gm
+        if not self.compile_config.direct_replay:
+            return split_gm
+
+        def capture_graph_inputs(*args, **kwargs):
+            result = split_gm(*args, **kwargs)
+            capture = self.compile_config.direct_callable_inputs
+            if capture is not None and not capture:
+                # Dynamo may have selected a different compiled graph for
+                # these inputs. Record the graph that actually executed.
+                inputs = (
+                    inspect.signature(split_gm.forward).bind(*args, **kwargs).args
+                    if kwargs
+                    else args
+                )
+                capture.append((split_gm, inputs, result))
+            return result
+
+        return capture_graph_inputs

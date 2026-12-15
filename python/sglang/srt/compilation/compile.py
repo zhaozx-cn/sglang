@@ -9,6 +9,10 @@ from typing import Any, Callable, Optional, Union
 import torch
 
 from sglang.srt.compilation.compilation_config import CompilationConfig
+from sglang.srt.compilation.compile_phase import (
+    get_pcg_capture_stream,
+    is_in_torch_compile_warmup,
+)
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
     is_in_tc_piecewise_cuda_graph,
 )
@@ -147,6 +151,122 @@ def _mark_dynamic_forward_batch(forward_batch) -> None:
         _mark_dynamic_on_value(value, dims)
 
 
+def _build_direct_replay(graph, graph_inputs, forward_inputs, module):
+    """Bind a split graph's lifted inputs using the real warmup invocation."""
+    placeholders = [node for node in graph.graph.nodes if node.op == "placeholder"]
+    if len(placeholders) != len(graph_inputs):
+        return None
+
+    forward_tensors = {
+        id(value): name
+        for name, value in forward_inputs.items()
+        if isinstance(value, torch.Tensor)
+    }
+    model_tensors = {id(value) for value in (*module.parameters(), *module.buffers())}
+    bound_inputs = list(graph_inputs)
+    live_inputs = {}
+    symbol_positions = {}
+    symbol_sources = {}
+
+    def symbol(value):
+        return value.node.expr if isinstance(value, torch.SymInt) else None
+
+    for index, (node, value) in enumerate(zip(placeholders, graph_inputs)):
+        fake = node.meta.get("example_value", node.meta.get("val"))
+        if isinstance(fake, torch.SymInt):
+            symbol_positions[index] = symbol(fake)
+        elif isinstance(value, torch.Tensor) and id(value) in forward_tensors:
+            if not isinstance(fake, torch.Tensor) or fake.ndim != value.ndim:
+                return None
+            dynamic_dims = {
+                dim: symbol(size)
+                for dim, size in enumerate(fake.shape)
+                if isinstance(size, torch.SymInt)
+            }
+            for dim, expr in dynamic_dims.items():
+                symbol_sources.setdefault(expr, (index, dim, False))
+            for dim, stride in enumerate(fake.stride()):
+                if isinstance(stride, torch.SymInt):
+                    symbol_sources.setdefault(symbol(stride), (index, dim, True))
+            bound_inputs[index] = None
+            live_inputs[index] = (
+                forward_tensors[id(value)],
+                value.shape,
+                value.stride(),
+                value.is_contiguous(),
+                value.dtype,
+                value.device,
+                value.requires_grad,
+                dynamic_dims,
+            )
+        elif not isinstance(value, torch.Tensor) or id(value) not in model_tensors:
+            logger.warning("Direct replay cannot bind FX input %s", node.name)
+            return None
+
+    if not set(symbol_positions.values()) <= symbol_sources.keys():
+        logger.warning(
+            "Direct replay has symbolic inputs with no live tensor dimension"
+        )
+        return None
+
+    def bind_inputs(arguments):
+        args = bound_inputs.copy()
+        for index, spec in live_inputs.items():
+            name, shape, stride, contiguous, dtype, device, grad, dynamic_dims = spec
+            value = arguments[name]
+            if (
+                not isinstance(value, torch.Tensor)
+                or value.dtype != dtype
+                or value.device != device
+                or value.ndim != len(shape)
+                or value.requires_grad != grad
+                or (
+                    not value.is_contiguous()
+                    if contiguous
+                    else value.stride() != stride
+                )
+                or any(
+                    actual != expected
+                    for dim, (actual, expected) in enumerate(zip(value.shape, shape))
+                    if dim not in dynamic_dims
+                )
+            ):
+                return None
+            args[index] = value
+
+        sizes = {
+            expr: args[index].stride(dim) if is_stride else args[index].shape[dim]
+            for expr, (index, dim, is_stride) in symbol_sources.items()
+        }
+        for index, spec in live_inputs.items():
+            if any(
+                args[index].shape[dim] != sizes[expr] for dim, expr in spec[-1].items()
+            ):
+                return None
+        for index, expr in symbol_positions.items():
+            args[index] = sizes[expr]
+        return args
+
+    return bind_inputs
+
+
+def _direct_replay_output(graph, graph_output, forward_output):
+    if graph_output is forward_output:
+        return graph
+    if (
+        isinstance(graph_output, tuple)
+        and len(graph_output) == 1
+        and graph_output[0] is forward_output
+    ):
+        # Dynamo flattens backend outputs and unwraps a single model result.
+        def replay(*args):
+            (output,) = graph(*args)
+            return output
+
+        return replay
+    return None
+
+
 def install_torch_compiled(
     module: torch.nn.Module,
     *,
@@ -160,6 +280,7 @@ def install_torch_compiled(
     if not callable(unbound_fwd):
         raise TypeError("module.__class__.forward must be callable")
     original_code = unbound_fwd.__code__
+    forward_signature = inspect.signature(unbound_fwd)
 
     dyn_map = dynamic_arg_dims or _infer_dynamic_arg_dims_from_annotations(unbound_fwd)
 
@@ -173,10 +294,9 @@ def install_torch_compiled(
     state = {
         "compiled": False,
         "compiled_callable": None,
-        "direct_callable": None,
-        "direct_inputs": None,
         "trace_none": None,
     }
+    direct_replays = {}
 
     def _none_form(bound) -> dict:
         """Which parameters were None at trace time.
@@ -192,25 +312,6 @@ def install_torch_compiled(
             for name, value in bound.arguments.items()
             if name != "self"
         }
-
-    def _direct_callable_inputs(direct, forward_fn):
-        """Placeholder names if ``direct`` can serve forward's call form."""
-        graph = getattr(direct, "graph", None)
-        if graph is None:
-            return None
-        params = list(inspect.signature(forward_fn).parameters.values())[1:]
-        if any(
-            p.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
-            for p in params
-        ):
-            # *args / **kwargs call forms are not representable as fixed graph
-            # inputs; keep torch.compile's argument normalization.
-            return None
-        names = {p.name for p in params}
-        placeholders = {node.name for node in graph.nodes if node.op == "placeholder"}
-        if not placeholders <= names:
-            return None
-        return placeholders
 
     def bytecode_hook(old_code, new_code):
         if old_code is not original_code:
@@ -240,8 +341,7 @@ def install_torch_compiled(
         if state["compiled"]:
             return
         # Mark dynamic dims only when we are about to compile
-        sig = inspect.signature(unbound_fwd)
-        ba = sig.bind(self, *args, **kwargs)
+        ba = forward_signature.bind(self, *args, **kwargs)
         ba.apply_defaults()
         for name, dims in (dyn_map or {}).items():
             if name in ba.arguments:
@@ -260,53 +360,92 @@ def install_torch_compiled(
             backend=backend_factory,
         )
 
-        # Trigger Dynamo so bytecode hook can capture
+        # Trigger Dynamo so the bytecode hook can capture.
         compiled_callable(*args, **kwargs)
-
         state["compiled"] = True
         state["compiled_callable"] = compiled_callable
+        state["trace_none"] = _none_form(ba)
 
-        if compile_config is not None and getattr(
-            compile_config, "direct_replay", False
-        ):
-            direct = compile_config.direct_callable
-            direct_inputs = (
-                _direct_callable_inputs(direct, unbound_fwd)
-                if direct is not None
-                else None
-            )
-            if direct_inputs:
-                state["direct_callable"] = direct
-                state["direct_inputs"] = direct_inputs
-                state["trace_none"] = _none_form(ba)
+    def _run_and_bind_replay(compiled_callable, arguments, args, kwargs, bucket):
+        capture = []
+        compile_config.direct_callable_inputs = capture
+        try:
+            result = compiled_callable(*args, **kwargs)
+        finally:
+            compile_config.direct_callable_inputs = None
+
+        if capture:
+            graph, graph_inputs, graph_output = capture[0]
+            replay = _direct_replay_output(graph, graph_output, result)
+            if replay is not None:
+                bind_inputs = _build_direct_replay(
+                    graph, graph_inputs, arguments, module
+                )
+                if bind_inputs is not None:
+                    direct_replays[bucket] = (replay, bind_inputs)
+                    logger.info(
+                        "Installed direct piecewise graph replay for %s at %d tokens",
+                        type(module).__name__,
+                        bucket[0],
+                    )
+                    return result
+
+        # An unsupported graph keeps using Dynamo for this bucket.
+        direct_replays[bucket] = None
+        logger.warning(
+            "Could not install direct piecewise graph replay for %s at %d tokens",
+            type(module).__name__,
+            bucket[0],
+        )
+        return result
 
     def trampoline(self, *args, **kwargs):
-        use_compiled = is_in_tc_piecewise_cuda_graph()
-        if use_compiled:
-            if not state["compiled"]:
-                _ensure_compiled(self, *args, **kwargs)
-
-            direct = state["direct_callable"]
-            if direct is not None:
-                # torch.compile's wrapper would run a Dynamo guard/cache lookup
-                # on every call. The split FX graph already owns the per-shape
-                # dispatch (each piece replays its own device graph), so replay
-                # it directly with the graph's own inputs.
-                signature = inspect.signature(unbound_fwd)
-                bound = signature.bind(self, *args, **kwargs)
-                bound.apply_defaults()
-                if _none_form(bound) == state["trace_none"]:
-                    direct_kwargs = {
-                        name: bound.arguments[name]
-                        for name in state["direct_inputs"]
-                    }
-                    return direct(**direct_kwargs)
-
-            compiled_callable = state["compiled_callable"]
-            return compiled_callable(*args, **kwargs)
-        else:
-            # Explicitly run the original uncompiled forward
+        if not is_in_tc_piecewise_cuda_graph():
             return unbound_fwd(self, *args, **kwargs)
+
+        if not state["compiled"]:
+            _ensure_compiled(self, *args, **kwargs)
+        compiled_callable = state["compiled_callable"]
+
+        # Let Dynamo select the graph throughout warmup and capture. Build a
+        # replay binding from the graph it chooses for the first real request
+        # in each bucket, whose input strides can differ from dummy inputs.
+        if (
+            compile_config is None
+            or not compile_config.direct_replay
+            or is_in_torch_compile_warmup()
+            or get_pcg_capture_stream() is not None
+        ):
+            return compiled_callable(*args, **kwargs)
+
+        bound = forward_signature.bind(self, *args, **kwargs)
+        bound.apply_defaults()
+        arguments = bound.arguments
+        if _none_form(bound) != state["trace_none"]:
+            return compiled_callable(*args, **kwargs)
+
+        token_input = arguments.get("input_embeds")
+        if token_input is None:
+            token_input = arguments.get("input_ids")
+        if not isinstance(token_input, torch.Tensor):
+            return compiled_callable(*args, **kwargs)
+        num_tokens = token_input.shape[0]
+        if num_tokens not in compile_config.capture_sizes:
+            return compiled_callable(*args, **kwargs)
+
+        forward_batch = arguments.get("forward_batch")
+        bucket = (num_tokens, getattr(forward_batch, "forward_mode", None))
+        if bucket not in direct_replays:
+            return _run_and_bind_replay(
+                compiled_callable, arguments, args, kwargs, bucket
+            )
+        entry = direct_replays[bucket]
+        if entry is not None:
+            replay, bind_inputs = entry
+            graph_inputs = bind_inputs(arguments)
+            if graph_inputs is not None:
+                return replay(*graph_inputs)
+        return compiled_callable(*args, **kwargs)
 
     module.forward = types.MethodType(trampoline, module)
     return module
