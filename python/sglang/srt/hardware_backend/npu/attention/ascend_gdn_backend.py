@@ -235,7 +235,11 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             )
             if fused_out is not None:
                 self._track_mamba_state_decode(
-                    forward_batch, conv_states, ssm_states, cache_indices
+                    forward_batch,
+                    conv_states,
+                    ssm_states,
+                    cache_indices,
+                    layer_id=layer.layer_id,
                 )
                 return fused_out
         elif "no_z_or_norm" not in _MEGA_GDN_REPORTED:
@@ -298,8 +302,17 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 query_start_loc=query_start_loc,
             )
 
+        # A layer may fall back while Mega decode is enabled. Keep it in
+        # the same tracking scheme so a fallback at the last layer still
+        # copies all finalized states.
         self._track_mamba_state_decode(
-            forward_batch, conv_states, ssm_states, cache_indices
+            forward_batch,
+            conv_states,
+            ssm_states,
+            cache_indices,
+            layer_id=(
+                layer.layer_id if envs.SGLANG_NPU_GDN_MEGA_DECODE.get() else None
+            ),
         )
         return core_attn_out
 
