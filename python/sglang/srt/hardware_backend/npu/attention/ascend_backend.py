@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Callable, List, Optional
 
 import torch
 import torch_npu
@@ -183,6 +183,7 @@ class ForwardMetadata:
     # int32 copy of the live KV lengths: the operator requires int32, while the
     # published seq_lens tensor may be int64.
     flash_attn_decode_seqused_kv: Optional[torch.Tensor] = None
+    flash_attn_decode_inactive_rows: Optional[torch.Tensor] = None
     flash_attn_decode_plan: Optional[torch.Tensor] = None  # int32 scheduling metadata
     flash_attn_decode_plan_key: Optional[tuple] = None  # (q heads, kv heads, D, Dv)
     # Captured plans per geometry, refreshed in place before every graph replay.
@@ -1289,6 +1290,16 @@ class AscendAttnBackend(AttentionBackend):
         seqused_kv.copy_(metadata.seq_lens[:bs])
         return seqused_kv
 
+    def _prepare_flash_attn_decode_graph_inputs(
+        self, metadata: ForwardMetadata, bs: int
+    ) -> torch.Tensor:
+        # Populate the fixed-address inputs before capture and before replay.
+        seqused_kv = self._flash_attn_decode_seqused(metadata, bs)
+        inactive_rows = metadata.flash_attn_decode_inactive_rows
+        assert inactive_rows is not None and inactive_rows.numel() == bs
+        torch.eq(seqused_kv, 0, out=inactive_rows)
+        return seqused_kv
+
     @staticmethod
     def _flash_attn_plan_key(layer: RadixAttention) -> tuple:
         return (
@@ -1372,7 +1383,7 @@ class AscendAttnBackend(AttentionBackend):
             metadata.block_tables.shape[0],
         )
         cu_seqlens_q = self._flash_attn_decode_lengths(metadata, bs)
-        seqused_kv = self._flash_attn_decode_seqused(metadata, bs)
+        seqused_kv = self._prepare_flash_attn_decode_graph_inputs(metadata, bs)
         for key, buffer in plans.items():
             schedule = self._build_flash_attn_decode_plan(
                 key, cu_seqlens_q, seqused_kv, bs
@@ -1391,6 +1402,9 @@ class AscendAttnBackend(AttentionBackend):
         v_cache: torch.Tensor,
         layer: RadixAttention,
         forward_batch: ForwardBatch,
+        output_epilogue: Optional[
+            Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        ] = None,
     ) -> torch.Tensor:
         """Plain decode through ``cann_ops_transformer.flash_attn``.
 
@@ -1411,7 +1425,15 @@ class AscendAttnBackend(AttentionBackend):
                 (num_token_padding, layer.tp_q_head_num * layer.v_head_dim)
             )
         query = query[:bs]
-        seqused_kv = self._flash_attn_decode_seqused(metadata, bs)
+        inactive_rows = metadata.flash_attn_decode_inactive_rows
+        if inactive_rows is None:
+            seqused_kv = self._flash_attn_decode_seqused(metadata, bs)
+            inactive_rows = seqused_kv == 0
+        else:
+            seqused_kv = metadata.flash_attn_decode_seqused_kv
+            assert seqused_kv is not None
+            seqused_kv = seqused_kv[:bs]
+            inactive_rows = inactive_rows[:bs]
         cu_seqlens_q = self._flash_attn_decode_lengths(metadata, bs)
         attn_output, _ = self.flash_attn(
             query,
@@ -1441,10 +1463,13 @@ class AscendAttnBackend(AttentionBackend):
             return_softmax_lse=False,
         )
         attn_output = attn_output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
+        if output_epilogue is not None and bs == num_token_padding:
+            return output_epilogue(attn_output, inactive_rows)
+
         # Idle / DP-padding rows carry a zero KV length and are not part of the
         # batch; zero them so downstream reductions never see the operator's
         # empty-softmax value.
-        attn_output.masked_fill_((seqused_kv == 0).unsqueeze(1), 0)
+        attn_output.masked_fill_(inactive_rows.unsqueeze(1), 0)
         if attn_output.shape[0] != num_token_padding:
             attn_output = torch.cat(
                 [
@@ -2136,6 +2161,9 @@ class AscendAttnBackend(AttentionBackend):
             metadata.flash_attn_decode_seqused_kv = torch.empty(
                 bs, dtype=torch.int32, device=self.device
             )
+            metadata.flash_attn_decode_inactive_rows = torch.empty(
+                bs, dtype=torch.bool, device=self.device
+            )
         if get_parallel().dcp_enabled:
             if "dcp_origin_out_cache_loc" in self.graph_metadata:
                 metadata.dcp_origin_out_cache_loc = self.graph_metadata[
@@ -2228,6 +2256,8 @@ class AscendAttnBackend(AttentionBackend):
                 dtype=dtype,
                 device=seq_lens.device,
             )
+        if metadata.flash_attn_decode_inactive_rows is not None:
+            self._prepare_flash_attn_decode_graph_inputs(metadata, bs)
         self.graph_metadata[bs] = metadata
         return metadata
 
@@ -4815,6 +4845,9 @@ class AscendAttnBackend(AttentionBackend):
         k_rope: Optional[torch.Tensor] = None,
         sinks: Optional[torch.Tensor] = None,
         q_descale: Optional[torch.Tensor] = None,
+        flash_attn_output_epilogue: Optional[
+            Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
+        ] = None,
     ):
         modelslim_kv_scheme = getattr(layer, "scheme", None)
 
@@ -4880,7 +4913,12 @@ class AscendAttnBackend(AttentionBackend):
                 layer, q, k_cache, v_cache, forward_batch, sinks=sinks
             ):
                 return self._forward_flash_attn_decode(
-                    q, k_cache, v_cache, layer, forward_batch
+                    q,
+                    k_cache,
+                    v_cache,
+                    layer,
+                    forward_batch,
+                    output_epilogue=flash_attn_output_epilogue,
                 )
 
         if sinks is not None or self.is_hybrid_swa:
@@ -5229,6 +5267,7 @@ class AscendAttnBackend(AttentionBackend):
                 k_rope=k_rope,
                 sinks=sinks,
                 q_descale=kwargs.get("q_descale"),
+                flash_attn_output_epilogue=kwargs.get("flash_attn_output_epilogue"),
             )
 
         if not self.use_mla:

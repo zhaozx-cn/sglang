@@ -29,6 +29,8 @@ from __future__ import annotations
 from typing import List, Optional, Tuple
 
 import torch
+import triton
+import triton.language as tl
 
 from sglang.srt.utils.custom_op import register_custom_op
 from sglang.srt.utils.device import is_npu
@@ -50,6 +52,58 @@ if is_npu():
     from sgl_kernel_npu.operators.norm import (
         split_qkvgate_gemma_rmsnorm_rope as _split_qkvgate_gemma_rmsnorm_rope,
     )
+
+    from sgl_kernel_npu.implementation.triton.utils.triton_utils import (
+        get_device_properties,
+    )
+
+    @triton.jit
+    def _fused_sigmoid_mul_with_inactive_rows_kernel(
+        x_ptr,
+        gate_ptr,
+        inactive_rows_ptr,
+        out_ptr,
+        num_tiles,
+        WIDTH: tl.constexpr,
+        TILES_PER_ROW: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+    ):
+        pid = tl.program_id(0)
+        for tile in tl.range(pid, num_tiles, tl.num_programs(0)):
+            row = tile // TILES_PER_ROW
+            col = tile % TILES_PER_ROW * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+            offset = row * WIDTH + col
+            active_col = col < WIDTH
+            inactive = tl.load(inactive_rows_ptr + row) != 0
+            x = tl.load(x_ptr + offset, mask=active_col, other=0.0).to(tl.float32)
+            gate = tl.load(gate_ptr + offset, mask=active_col, other=0.0).to(tl.float32)
+            # Preserve the order of the unfused path, including on masked rows.
+            x = tl.where(inactive, 0.0, x)
+            tl.store(out_ptr + offset, x * tl.sigmoid(gate), mask=active_col)
+
+    def _fake_sigmoid_mul_with_inactive_rows(
+        x: torch.Tensor, gate: torch.Tensor, inactive_rows: torch.Tensor
+    ) -> torch.Tensor:
+        return x.new_empty(x.shape)
+
+    @register_custom_op(fake_impl=_fake_sigmoid_mul_with_inactive_rows)
+    def fused_sigmoid_mul_with_inactive_rows(
+        x: torch.Tensor, gate: torch.Tensor, inactive_rows: torch.Tensor
+    ) -> torch.Tensor:
+        x = x.contiguous()
+        gate = gate.contiguous()
+        out = torch.empty_like(x)
+        rows, width = x.shape
+        block_size = 2048
+        tiles_per_row = triton.cdiv(width, block_size)
+        num_tiles = rows * tiles_per_row
+        if num_tiles == 0:
+            return out
+        _, num_vector_cores = get_device_properties()
+        _fused_sigmoid_mul_with_inactive_rows_kernel[(min(num_tiles, num_vector_cores),)](
+            x, gate, inactive_rows, out, num_tiles, width, tiles_per_row, block_size
+        )
+        return out
 
     def _fake_sigmoid_mul(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         return x.new_empty(x.shape)

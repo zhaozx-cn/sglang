@@ -309,6 +309,7 @@ if _is_npu:
     from sglang.srt.hardware_backend.npu.traceable_kernels import (
         fused_qkvzba_split_reshape_cat_contiguous,
         fused_sigmoid_mul as npu_fused_sigmoid_mul,
+        fused_sigmoid_mul_with_inactive_rows as npu_fused_sigmoid_mul_with_inactive_rows,
     )
     from sglang.srt.hardware_backend.npu.super_kernel import (
         SCOPE_ATTENTION,
@@ -1789,9 +1790,27 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             forward_batch=forward_batch,
         )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+        gate_applied = False
+        if (
+            _is_npu
+            and self.attn_output_gate
+            and forward_batch.forward_mode.is_decode_or_idle()
+        ):
 
-        if self.attn_output_gate:
+            def output_epilogue(attn_output, inactive_rows):
+                nonlocal gate_applied
+                gate_applied = True
+                return npu_fused_sigmoid_mul_with_inactive_rows(
+                    attn_output, gate.reshape_as(attn_output), inactive_rows
+                )
+
+            attn_output = self.attn(
+                q, k, v, forward_batch, flash_attn_output_epilogue=output_epilogue
+            )
+        else:
+            attn_output = self.attn(q, k, v, forward_batch)
+
+        if self.attn_output_gate and not gate_applied:
             if _fp8_tuple_input(self.o_proj, attn_output.shape[0]):
                 attn_output = fused_sigmoid_mul(attn_output, gate, quant=True)
             elif not _is_npu:
