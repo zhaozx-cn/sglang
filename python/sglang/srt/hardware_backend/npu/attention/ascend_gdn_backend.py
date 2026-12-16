@@ -29,6 +29,9 @@ from sglang.srt.mem_cache.memory_pool import MambaPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
+    is_in_tc_piecewise_cuda_graph,
+)
 from sglang.srt.speculative.eagle_info import EagleDraftInput, EagleVerifyInput
 
 # Geometry accepted by the fused MegaGdnDecode operator. It packs Q, K and V
@@ -75,6 +78,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         decode_backend = backends.decode
         prefill_backend = backends.prefill
         self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
+        self._prefill_state_views: dict[
+            int, tuple[MambaPool.State, int, MambaPool.State]
+        ] = {}
         if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
             # GDN reads only device-resident lengths. Opt out so a hybrid
             # Qwen3.5 model can run mirrorless once the full-attention backend
@@ -578,6 +584,22 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         # [tokens, Hv, Dv] -> [1, tokens, Hv, Dv]
         return out.unsqueeze(0)
 
+    def _get_piecewise_prefill_state(self, layer_id: int) -> MambaPool.State:
+        # Route each call so layer-wise state transfers still finish before use.
+        state = self.state_layer(layer_id)
+        pool_state = state.view.mamba_cache
+        view_layer_id = state.view_layer_id
+        cached = self._prefill_state_views.get(layer_id)
+        if cached is not None:
+            cached_pool_state, cached_layer_id, layer_state = cached
+            if cached_pool_state is pool_state and cached_layer_id == view_layer_id:
+                return layer_state
+
+        # The views alias the pool tensors and see subsequent in-place writes.
+        layer_state = state.view.mamba2_layer_cache(view_layer_id)
+        self._prefill_state_views[layer_id] = (pool_state, view_layer_id, layer_state)
+        return layer_state
+
     def forward_extend(
         self,
         layer: RadixLinearAttention,
@@ -603,7 +625,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         retrieve_next_sibling = forward_metadata.retrieve_next_sibling
         retrieve_parent_token = forward_metadata.retrieve_parent_token
 
-        mamba_cache_params = self.state_layer_cache(layer.layer_id)
+        if not is_target_verify and is_in_tc_piecewise_cuda_graph():
+            mamba_cache_params = self._get_piecewise_prefill_state(layer.layer_id)
+        else:
+            mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
         if is_target_verify:
