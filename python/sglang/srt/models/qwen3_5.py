@@ -304,6 +304,11 @@ if _is_cpu:
     )
 
 if _is_npu:
+    from sglang.srt.hardware_backend.npu.quantization.linear_method_npu import (
+        NPUMXFP8LinearMethod,
+        npu_w8a8_mxfp8_linear,
+    )
+
     # NPU uses the Ascend-tuned implementations, wrapped as opaque custom ops:
     # triton-ascend launches are not traceable by Dynamo (see traceable_kernels).
     from sglang.srt.hardware_backend.npu.traceable_kernels import (
@@ -956,8 +961,39 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # the large projection. Only the small b/a projection is unpacked.
             if isinstance(hidden_states, tuple):
                 hidden_states = hidden_states[0]
-            projected_states_qkv, _ = self.in_proj_qkv(hidden_states)
-            projected_states_z, _ = self.in_proj_z(hidden_states)
+            projection_input = hidden_states
+            qkv_method = getattr(
+                getattr(self.in_proj_qkv, "scheme", None), "kernel", self.in_proj_qkv.quant_method
+            )
+            z_method = getattr(
+                getattr(self.in_proj_z, "scheme", None), "kernel", self.in_proj_z.quant_method
+            )
+            if (
+                _is_npu
+                and hidden_states.dtype == torch.bfloat16
+                and hidden_states.ndim == 2
+                and hidden_states.is_contiguous()
+                and not getattr(self.in_proj_qkv, "mxfp8_tp_padding", None)
+                and not getattr(self.in_proj_z, "mxfp8_tp_padding", None)
+                and not get_forward().sp_active
+                and (
+                    isinstance(qkv_method, NPUMXFP8LinearMethod)
+                    and isinstance(z_method, NPUMXFP8LinearMethod)
+                    or (
+                        getattr(qkv_method, "w8a8_block_fp8_linear", None)
+                        is npu_w8a8_mxfp8_linear
+                        and getattr(z_method, "w8a8_block_fp8_linear", None)
+                        is npu_w8a8_mxfp8_linear
+                    )
+                )
+            ):
+                prepared = qkv_method.prepare_input_for_overlap(
+                    self.in_proj_qkv, hidden_states
+                )
+                if prepared is not None:
+                    projection_input = prepared
+            projected_states_qkv, _ = self.in_proj_qkv(projection_input)
+            projected_states_z, _ = self.in_proj_z(projection_input)
             projected_states_ba, _ = self.in_proj_ba(hidden_states)
             return projected_states_qkv, projected_states_z, projected_states_ba
         if _use_aiter and self._fused_in_proj_weight is not None:
