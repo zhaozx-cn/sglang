@@ -1116,7 +1116,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             # Match vLLM-Ascend's packed QKVZ/BA prepare path. The Triton
             # kernel copies QKV, creates Z as a view, splits B/A, and clears
             # the recurrent output buffer in one launch.
-            from sglang.kernels.ops.attention.fused_gdn_prepare import fused_gdn_prepare
+            from sgl_kernel_npu.fla.fused_gdn_prepare import fused_gdn_prepare
 
             num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
             num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
