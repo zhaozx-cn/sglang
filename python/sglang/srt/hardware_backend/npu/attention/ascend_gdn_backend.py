@@ -857,8 +857,15 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 and query.shape[-1] == key.shape[-1] == value.shape[-1] == 128
                 and ssm_states.dtype in (torch.bfloat16, torch.float32)
             )
+            use_chunk64 = (
+                not use_chunk32
+                and self.fla_chunk_indices is not None
+                and query.dtype == torch.bfloat16
+                and query.shape[-1] == key.shape[-1] == value.shape[-1] == 128
+                and ssm_states.dtype in (torch.bfloat16, torch.float32)
+            )
             head_major_gates = (
-                use_chunk32
+                (use_chunk32 or use_chunk64)
                 and qkv_layout == "BNSD"
                 and "gate_layout" in _fla_chunk_gdn_options()
             )

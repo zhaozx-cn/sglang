@@ -104,9 +104,9 @@ def main():
         ]
         gates = (g, raw_beta if chunk == 32 else beta)
         kwargs = {}
-        if chunk == 32 and args.no_beta_export:
+        if chunk in (32, 64) and args.no_beta_export:
             kwargs["export_beta_eff"] = False
-        if chunk == 32 and args.head_major_gates:
+        if chunk in (32, 64) and args.head_major_gates:
             gates = tuple(x.transpose(1, 2).contiguous() for x in gates)
             kwargs["gate_layout"] = "BNS"
 
@@ -133,7 +133,7 @@ def main():
                 assert h.shape[1] == sum((n + chunk - 1) // chunk for n in args.lengths)
             else:
                 assert h is None
-            if chunk == 32 and args.no_beta_export:
+            if chunk in (32, 64) and args.no_beta_export:
                 assert beta_eff is None
             error = None
             if reference is None:
