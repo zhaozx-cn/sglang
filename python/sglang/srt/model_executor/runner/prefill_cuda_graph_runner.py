@@ -366,12 +366,6 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         return isinstance(self.model_runner.attn_backend, DeepseekSparseAttnBackend)
 
     def __init__(self, model_runner: ModelRunner):
-        if get_schedule().enable_mixed_chunk:
-            backend = get_exec().graph.cuda_graph_config.prefill.backend
-            assert backend in (Backend.BREAKABLE, Backend.FULL), (
-                "Mixed chunk prefill requires a padded prefill CUDA graph "
-                f"backend; got '{backend}'."
-            )
         super().__init__(model_runner)
         self.dllm_attention = model_runner.attn_backend.dllm_attention
         self._backend_can_run_prefill_cuda_graph = (

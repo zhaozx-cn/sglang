@@ -52,7 +52,6 @@ from sglang.srt.runtime_context import (
     get_exec,
     get_forward,
     get_parallel,
-    get_schedule,
 )
 
 if TYPE_CHECKING:
@@ -195,13 +194,6 @@ class PiecewiseNPUGraphBackend(TcPiecewiseCudaGraphBackend):
         if is_tbo_enabled():
             raise ValueError(
                 "NPU tc_piecewise prefill graph does not support two-batch overlap"
-            )
-        if get_schedule().enable_mixed_chunk:
-            # Mixed chunk requires the padded prefill-graph backends, which
-            # capture a fixed request-slot layout; the tc path has no such axis.
-            raise ValueError(
-                "NPU tc_piecewise prefill graph does not support mixed chunk; "
-                "disable --enable-mixed-chunk"
             )
         if (
             get_moe_a2a_backend().is_ascend_ops()
