@@ -16,9 +16,13 @@ from sglang.srt.hardware_backend.npu.utils import init_npu_backend
 init_npu_backend()
 
 from sgl_kernel_npu.fla.fused_gdn_gating import fused_gdn_gating_npu
+from sgl_kernel_npu.operators.attention.gdn import fused_gdn_gating_without_sigmoid
 
 from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (
     AscendGDNAttnBackend,
+)
+from sglang.srt.hardware_backend.npu.attention.gdn_prefill_gates import (
+    prepare_gdn_head_major_gates,
 )
 from sglang.srt.hardware_backend.npu.attention.gdn_prefill_store import (
     store_gdn_prefill_states,
@@ -534,6 +538,20 @@ class TestFlaA5GDNBackend(unittest.TestCase):
                 for seq, length in enumerate(lengths):
                     if not length:
                         torch.testing.assert_close(final[seq], initial[seq], rtol=0, atol=0)
+
+    @torch.inference_mode()
+    def test_chunk32_head_major_gate_preparation(self):
+        heads, tokens = 32, 1324
+        a_log = torch.randn(heads, device="npu")
+        dt_bias = torch.randn(heads, device="npu", dtype=torch.bfloat16)
+        gates = torch.randn(tokens, 2 * heads, device="npu", dtype=torch.bfloat16)
+        a, b = gates.split(heads, dim=1)
+        expected_g, expected_beta = fused_gdn_gating_without_sigmoid(
+            a_log, a.contiguous(), b.contiguous(), dt_bias
+        )
+        g, beta = prepare_gdn_head_major_gates(a_log, a, b, dt_bias)
+        torch.testing.assert_close(g, expected_g[0].T, rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(beta, expected_beta.T, rtol=0, atol=0)
 
     @torch.inference_mode()
     def test_chunk32_fused_checkpoint_store(self):

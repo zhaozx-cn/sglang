@@ -1,5 +1,7 @@
 import os
 from dataclasses import replace
+from functools import cache
+from inspect import signature
 from typing import Optional, Tuple, Union
 
 import torch
@@ -23,6 +25,9 @@ except ImportError:  # pragma: no cover - depends on the installed wheel
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
+)
+from sglang.srt.hardware_backend.npu.attention.gdn_prefill_gates import (
+    prepare_gdn_head_major_gates,
 )
 from sglang.srt.hardware_backend.npu.attention.gdn_prefill_store import (
     store_gdn_prefill_states,
@@ -53,6 +58,13 @@ MEGA_GDN_ACTIVATIONS = ("silu", "swish")
 # Temporary diagnostics for the fused MegaGdnDecode path: each distinct skip
 # reason and the first successful use are printed once per process.
 _MEGA_GDN_REPORTED = set()
+
+
+@cache
+def _fla_chunk_gdn_options():
+    from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd
+
+    return signature(npu_chunk_gated_delta_rule_fwd).parameters.keys()
 
 
 class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
@@ -845,7 +857,14 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 and query.shape[-1] == key.shape[-1] == value.shape[-1] == 128
                 and ssm_states.dtype in (torch.bfloat16, torch.float32)
             )
-            if use_chunk32:
+            head_major_gates = (
+                use_chunk32
+                and qkv_layout == "BNSD"
+                and "gate_layout" in _fla_chunk_gdn_options()
+            )
+            if head_major_gates:
+                g, beta = prepare_gdn_head_major_gates(layer.A_log, a, b, layer.dt_bias)
+            elif use_chunk32:
                 g, beta = fused_gdn_gating_without_sigmoid(
                     layer.A_log, a, b, layer.dt_bias
                 )
@@ -864,6 +883,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 return_intermediate_states=forward_metadata.has_mamba_track_mask,
                 qkv_layout=qkv_layout,
                 use_chunk32=use_chunk32,
+                head_major_gates=head_major_gates,
             )
 
             if (
@@ -918,15 +938,21 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         return_intermediate_states=True,
         qkv_layout="BSND",
         use_chunk32=False,
+        head_major_gates=False,
     ):
         from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd
 
         # Both kernels normalize raw Q/K. Decay g is in the natural-log
         # domain; CHUNK32 also applies sigmoid to raw beta in the kernel.
-        g = g.to(torch.float32)  # [T, Nv]
+        g = g.to(torch.float32)
+        optional = {}
+        if use_chunk32 and "export_beta_eff" in _fla_chunk_gdn_options():
+            optional["export_beta_eff"] = False
+        if head_major_gates:
+            optional["gate_layout"] = "BNS"
 
         # Variable-length requests share physical B=1. SGL Conv1D already
-        # writes head-first Q/K/V; g and beta always remain token-first.
+        # writes head-first Q/K/V when their head widths match.
         outputs = npu_chunk_gated_delta_rule_fwd(
             q.unsqueeze(0),
             k.unsqueeze(0),
@@ -953,6 +979,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             return_intermediate_states=return_intermediate_states,
             state_v_first=True,
             layout=qkv_layout,
+            **optional,
         )
         core_attn_out, last_recurrent_state = outputs[:2]
         if self.fla_empty_seq_indices is not None:
