@@ -213,16 +213,10 @@ _GDN_FUSED_QKVZBA_RATIOS = (
 def _gdn_stacked_params_mapping():
     """Checkpoint-to-module mapping for the GDN input projections.
 
-    Ascend builds ``in_proj_qkv`` and ``in_proj_z`` as separate Linears, so
-    their GEMMs stay separate and the split/reshape kernel is not needed; both
-    load straight from their checkpoint names. Other backends keep the fused
-    ``in_proj_qkvz`` module and split the checkpoint's shards into it.
+    The packed ``in_proj_qkvz`` module receives the Q/K/V/Z checkpoint shards
+    and keeps the projection packed until the fused GDN prepare kernel. BA is
+    split into the two gate projections.
     """
-    if _is_npu:
-        return [
-            ("in_proj_ba.", "in_proj_b.", 0),
-            ("in_proj_ba.", "in_proj_a.", 1),
-        ]
     return [
         ("in_proj_qkvz.", "in_proj_qkv.", (0, 1, 2)),
         ("in_proj_qkvz.", "in_proj_z.", 3),
@@ -436,38 +430,17 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
         self.conv1d.weight.data = self.conv1d.weight.data.unsqueeze(1)
 
-        # projection of the input hidden states
-        # On Ascend the qkv and z GEMMs stay separate: one merged GEMM would
-        # need the costly split/reshape kernel to recover `mixed_qkv` and `z`,
-        # while two GEMMs already produce the layout the GDN consumers want.
-        # Only `in_proj_ba` still needs a split afterwards.
-        self._split_qkvz_in_proj = _is_npu
-        if self._split_qkvz_in_proj:
-            self.in_proj_qkv = self.create_qkv_proj(
-                hidden_size=self.hidden_size,
-                key_dim=self.key_dim,
-                value_dim=self.value_dim,
-                quant_config=quant_config,
-                prefix=add_prefix("in_proj_qkv", prefix),
-                parallel_group=parallel_group,
-            )
-            self.in_proj_z = self.create_z_proj(
-                hidden_size=self.hidden_size,
-                value_dim=self.value_dim,
-                quant_config=quant_config,
-                prefix=add_prefix("in_proj_z", prefix),
-                parallel_group=parallel_group,
-            )
-            self.in_proj_qkvz = None
-        else:
-            self.in_proj_qkvz = self.create_qkvz_proj(
-                hidden_size=self.hidden_size,
-                key_dim=self.key_dim,
-                value_dim=self.value_dim,
-                quant_config=quant_config,
-                prefix=add_prefix("in_proj_qkvz", prefix),
-                parallel_group=parallel_group,
-            )
+        # Keep QKVZ packed so fused GDN preparation handles projection unpacking.
+        # BA remains a separate projection and is split in the same fused launch.
+        self._split_qkvz_in_proj = False
+        self.in_proj_qkvz = self.create_qkvz_proj(
+            hidden_size=self.hidden_size,
+            key_dim=self.key_dim,
+            value_dim=self.value_dim,
+            quant_config=quant_config,
+            prefix=add_prefix("in_proj_qkvz", prefix),
+            parallel_group=parallel_group,
+        )
 
         self.in_proj_ba = self.create_ba_proj(
             hidden_size=self.hidden_size,
@@ -480,10 +453,7 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         # Override weight loaders for packed checkpoint format.
         # Important: for FP8, this must cover not only `.weight` but also
         # `weight_scale_inv` / `weight_scale` / `input_scale` if present.
-        if self._split_qkvz_in_proj:
-            self._bind_packed_weight_loaders(self.in_proj_qkv)
-        else:
-            self._bind_packed_weight_loaders(self.in_proj_qkvz)
+        self._bind_packed_weight_loaders(self.in_proj_qkvz)
         self._bind_packed_weight_loaders(self.in_proj_ba)
         self._fused_in_proj_weight: Optional[torch.Tensor] = None
         self._fused_in_proj_qkvz_width = 0
@@ -955,47 +925,6 @@ class Qwen3_5GatedDeltaNet(nn.Module):
         )
 
     def _forward_input_proj(self, hidden_states: torch.Tensor):
-        if getattr(self, "_split_qkvz_in_proj", False):
-            # Ascend: keep the qkv and z GEMMs separate and return them in the
-            # layout the GDN consumers expect, so no split/reshape is needed for
-            # the large projection. Only the small b/a projection is unpacked.
-            if isinstance(hidden_states, tuple):
-                hidden_states = hidden_states[0]
-            projection_input = hidden_states
-            qkv_method = getattr(
-                getattr(self.in_proj_qkv, "scheme", None), "kernel", self.in_proj_qkv.quant_method
-            )
-            z_method = getattr(
-                getattr(self.in_proj_z, "scheme", None), "kernel", self.in_proj_z.quant_method
-            )
-            if (
-                _is_npu
-                and hidden_states.dtype == torch.bfloat16
-                and hidden_states.ndim == 2
-                and hidden_states.is_contiguous()
-                and not getattr(self.in_proj_qkv, "mxfp8_tp_padding", None)
-                and not getattr(self.in_proj_z, "mxfp8_tp_padding", None)
-                and not get_forward().sp_active
-                and (
-                    isinstance(qkv_method, NPUMXFP8LinearMethod)
-                    and isinstance(z_method, NPUMXFP8LinearMethod)
-                    or (
-                        getattr(qkv_method, "w8a8_block_fp8_linear", None)
-                        is npu_w8a8_mxfp8_linear
-                        and getattr(z_method, "w8a8_block_fp8_linear", None)
-                        is npu_w8a8_mxfp8_linear
-                    )
-                )
-            ):
-                prepared = qkv_method.prepare_input_for_overlap(
-                    self.in_proj_qkv, hidden_states
-                )
-                if prepared is not None:
-                    projection_input = prepared
-            projected_states_qkv, _ = self.in_proj_qkv(projection_input)
-            projected_states_z, _ = self.in_proj_z(projection_input)
-            projected_states_ba, _ = self.in_proj_ba(hidden_states)
-            return projected_states_qkv, projected_states_z, projected_states_ba
         if _use_aiter and self._fused_in_proj_weight is not None:
             # Unquantized BF16 projections consume the bf16 side of the fused
             # AR+RMSNorm tuple; one aiter GEMM replaces the two separate
@@ -1181,6 +1110,22 @@ class Qwen3_5GatedDeltaNet(nn.Module):
             b, a = projected_states_ba.split([num_v_heads_tp, num_v_heads_tp], dim=-1)
             b = b.contiguous()
             a = a.contiguous()
+        elif _is_npu:
+            # Match vLLM-Ascend's packed QKVZ/BA prepare path. The Triton
+            # kernel copies QKV, creates Z as a view, splits B/A, and clears
+            # the recurrent output buffer in one launch.
+            from sglang.kernels.ops.attention.fused_gdn_prepare import fused_gdn_prepare
+
+            num_k_heads_tp = triton.cdiv(self.num_k_heads, self.attn_tp_size)
+            num_v_heads_tp = triton.cdiv(self.num_v_heads, self.attn_tp_size)
+            qkv_width = 2 * num_k_heads_tp * self.head_k_dim + num_v_heads_tp * self.head_v_dim
+            mixed_qkv, z, b, a, _ = fused_gdn_prepare(
+                projected_states_qkvz,
+                projected_states_ba,
+                qkv_width,
+                num_v_heads_tp,
+                self.head_v_dim,
+            )
         elif use_fused_proj_conv:
             # GDN owns indexed Conv1D state and the safe unpack/Conv boundary;
             # it replaces these temporary B/A placeholders before recurrence.
