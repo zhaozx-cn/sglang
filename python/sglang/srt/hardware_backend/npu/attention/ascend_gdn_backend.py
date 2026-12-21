@@ -24,6 +24,9 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
+from sglang.srt.hardware_backend.npu.attention.gdn_prefill_store import (
+    store_gdn_prefill_states,
+)
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
@@ -100,6 +103,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
 
     def _prepare_mamba_track_metadata(self, forward_batch: ForwardBatch):
         self.fla_chunk32_track_metadata = None
+        self.fla_chunk32_store_final_rows = None
         if self.forward_metadata.has_mamba_track_mask:
             mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
                 as_tuple=True
@@ -118,6 +122,28 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 self.fla_chunk32_track_metadata = replace(
                     metadata, track_ssm_h_src=src
                 )
+                # Parallel stores must have distinct destinations. Resolve
+                # sequence-end checkpoint sources against the new final state
+                # rather than reading a working slot written by the same launch.
+                working = metadata.mamba_cache_indices
+                h_dst = metadata.track_ssm_h_dst
+                final_dst = metadata.track_ssm_final_dst
+                final_src = metadata.track_ssm_final_src
+                slots = torch.cat((working, h_dst, final_dst, final_src)).tolist()
+                dst_count = len(slots) - final_src.numel()
+                destinations = slots[:dst_count]
+                working_rows = {
+                    slot: row for row, slot in enumerate(slots[: working.numel()])
+                }
+                sources = slots[dst_count:]
+                if (
+                    len(set(destinations)) == dst_count
+                    and min(destinations, default=-1) >= 0
+                    and all(slot in working_rows for slot in sources)
+                ):
+                    self.fla_chunk32_store_final_rows = final_src.new_tensor(
+                        [working_rows[slot] for slot in sources]
+                    )
 
     def prepare_gdn_inputs(
         self,
@@ -839,6 +865,28 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 qkv_layout=qkv_layout,
                 use_chunk32=use_chunk32,
             )
+
+            if (
+                use_chunk32
+                and forward_metadata.has_mamba_track_mask
+                and self.fla_chunk32_store_final_rows is not None
+                and last_recurrent_state is not None
+                and h is not None
+                and ssm_states.is_contiguous()
+                and last_recurrent_state.is_contiguous()
+            ):
+                track_metadata = self.fla_chunk32_track_metadata
+                store_gdn_prefill_states(
+                    ssm_states,
+                    last_recurrent_state,
+                    h,
+                    cache_indices,
+                    track_metadata.track_ssm_h_src,
+                    track_metadata.track_ssm_h_dst,
+                    self.fla_chunk32_store_final_rows,
+                    track_metadata.track_ssm_final_dst,
+                )
+                return core_attn_out
 
             if last_recurrent_state is not None:
                 last_recurrent_state = last_recurrent_state.to(

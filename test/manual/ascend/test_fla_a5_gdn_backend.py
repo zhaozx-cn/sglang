@@ -20,6 +20,9 @@ from sgl_kernel_npu.fla.fused_gdn_gating import fused_gdn_gating_npu
 from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (
     AscendGDNAttnBackend,
 )
+from sglang.srt.hardware_backend.npu.attention.gdn_prefill_store import (
+    store_gdn_prefill_states,
+)
 from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
@@ -533,6 +536,28 @@ class TestFlaA5GDNBackend(unittest.TestCase):
                         torch.testing.assert_close(final[seq], initial[seq], rtol=0, atol=0)
 
     @torch.inference_mode()
+    def test_chunk32_fused_checkpoint_store(self):
+        device = "npu"
+        working = torch.tensor([4, 1], dtype=torch.int32, device=device)
+        h_rows = torch.tensor([2], dtype=torch.int64, device=device)
+        h_dst = torch.tensor([3], dtype=torch.int64, device=device)
+        final_rows = torch.tensor([1], dtype=torch.int64, device=device)
+        final_dst = torch.tensor([6], dtype=torch.int64, device=device)
+        h = torch.randn(4, 2, 128, 128, dtype=torch.bfloat16, device=device)
+        for dtype in (torch.bfloat16, torch.float32):
+            with self.subTest(dtype=dtype):
+                pool = torch.randn(7, 2, 128, 128, dtype=dtype, device=device)
+                final = torch.randn(2, 2, 128, 128, dtype=dtype, device=device)
+                expected = pool.clone()
+                expected[working] = final
+                expected[h_dst] = h[h_rows].to(dtype)
+                expected[final_dst] = final[final_rows]
+                store_gdn_prefill_states(
+                    pool, final, h, working, h_rows, h_dst, final_rows, final_dst
+                )
+                torch.testing.assert_close(pool, expected, rtol=0, atol=0)
+
+    @torch.inference_mode()
     def test_chunk32_prefix_checkpoint_continuation(self):
         lengths = [65, 130, 64]
         backend, layer, cache, batch, raw, a, b = make_extend_case(
@@ -571,6 +596,7 @@ class TestFlaA5GDNBackend(unittest.TestCase):
         backend._prepare_mamba_track_metadata(batch)
         self.assertEqual(md.track_ssm_h_src.tolist(), [1, 3])
         self.assertEqual(backend.fla_chunk32_track_metadata.track_ssm_h_src.tolist(), [2, 5])
+        self.assertEqual(backend.fla_chunk32_store_final_rows.tolist(), [2])
         full = backend.forward_extend(layer, batch, raw, a, b)
         for seq, (offset, length) in enumerate(zip((0, 65, 195), lengths)):
             dst = seq + 3
