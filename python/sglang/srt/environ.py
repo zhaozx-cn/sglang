@@ -1375,6 +1375,8 @@ class Envs:
     # the fused_gdn_decode path. Q/K L2 norm and the beta sigmoid are then done
     # outside the kernel. Opt-in for A/B and accuracy validation.
     SGLANG_NPU_GDN_DECODE_RECURRENT_KERNEL = EnvBool(False)
+    # Use the fused A5 FLA CHUNK32 prefill kernel for compatible layers.
+    SGLANG_NPU_GDN_PREFILL_CHUNK32 = EnvBool(True)
     # Decode GDN with the fused MegaGdnDecode operator, which runs the causal
     # convolution, the decay/beta gating, the recurrent delta-rule update and
     # the gated output norm in one kernel. It applies the layer's output norm

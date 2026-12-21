@@ -20,15 +20,17 @@ from sgl_kernel_npu.fla.fused_gdn_gating import fused_gdn_gating_npu
 from sglang.srt.hardware_backend.npu.attention.ascend_gdn_backend import (
     AscendGDNAttnBackend,
 )
+from sglang.srt.layers.attention.mamba.mamba2_metadata import ForwardMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
-def make_backend(lengths, slots=None):
+def make_backend(lengths, slots=None, *, chunk32=False):
     backend = object.__new__(AscendGDNAttnBackend)
+    backend.fla_prefill_chunk32 = chunk32
     cu = [0]
     for length in lengths:
         cu.append(cu[-1] + length)
-    backend.forward_metadata = SimpleNamespace(
+    backend.forward_metadata = ForwardMetadata(
         query_start_loc=torch.tensor(cu, dtype=torch.int32, device="npu"),
         mamba_cache_indices=torch.tensor(
             list(range(len(lengths))) if slots is None else slots,
@@ -41,10 +43,11 @@ def make_backend(lengths, slots=None):
 
 
 def make_extend_case(
-    lengths, *, heads=2, value_dim=128, kernel_size=4, state_len=3, bias=False
+    lengths, *, heads=2, value_dim=128, kernel_size=4, state_len=3, bias=False,
+    chunk32=False,
 ):
     slots = list(reversed(range(len(lengths))))
-    backend = make_backend(lengths, slots)
+    backend = make_backend(lengths, slots, chunk32=chunk32)
     backend.graph_mode = False
     md = backend.forward_metadata
     md.retrieve_next_token = md.retrieve_next_sibling = md.retrieve_parent_token = None
@@ -106,7 +109,7 @@ def make_extend_case(
     return backend, layer, cache, batch, raw, a, b
 
 
-def oracle(q, k, v, g, beta, initial, lengths):
+def oracle(q, k, v, g, beta, initial, lengths, *, chunk_size=64):
     q = q.cpu().float()
     k = k.cpu().float()
     v = v.cpu().float()
@@ -124,7 +127,7 @@ def oracle(q, k, v, g, beta, initial, lengths):
     for seq, length in enumerate(lengths):
         state = initial[seq].cpu().float().clone()
         for token in range(length):
-            if token % 64 == 0:
+            if token % chunk_size == 0:
                 snapshots.append(state.clone())
             pos = offset + token
             state *= g[pos].exp()[:, None, None]
@@ -492,6 +495,121 @@ class TestFlaA5GDNBackend(unittest.TestCase):
         self.assert_numeric("conv_chunked/output", torch.cat((first, second)), full)
         self.assert_numeric("conv_chunked/state", cache.temporal, full_state)
         torch.testing.assert_close(cache.conv[0], full_conv, rtol=0, atol=0)
+
+
+    @torch.inference_mode()
+    def test_chunk32_varlen_precision(self):
+        for lengths, layout, state_dtype in (
+            ([31, 32, 33, 0, 65], "BSND", torch.bfloat16),
+            ([0, 33, 65, 129], "BNSD", torch.float32),
+        ):
+            with self.subTest(lengths=lengths, layout=layout, state_dtype=state_dtype):
+                q, k, v, g, _, initial = self.inputs(lengths, 16, state_dtype)
+                raw_beta = torch.randn_like(g, dtype=torch.bfloat16)
+                reference = oracle(
+                    q, k, v, g, raw_beta.float().sigmoid(), initial, lengths, chunk_size=32
+                )
+                qkv = (q, k, v)
+                if layout == "BNSD":
+                    qkv = tuple(t.transpose(0, 1).contiguous() for t in qkv)
+                backend = make_backend(lengths, chunk32=True)
+                out, final, h = backend.chunk_gdn(
+                    *qkv, g, raw_beta, initial, qkv_layout=layout, use_chunk32=True
+                )
+                self.assertEqual(h.shape[0], sum((n + 31) // 32 for n in lengths))
+                self.assertEqual(final.dtype, state_dtype)
+                for label, actual, expected in zip(
+                    ("output", "final", "h"), (out, final, h), reference
+                ):
+                    self.assert_numeric(f"chunk32/{layout}/{label}", actual, expected)
+                baseline, base_final, _ = backend.chunk_gdn(
+                    q, k, v, g, raw_beta.float().sigmoid().bfloat16(), initial,
+                    return_intermediate_states=False,
+                )
+                self.assert_numeric(f"chunk32/{layout}/vs_chunk64_output", out, baseline)
+                self.assert_numeric(f"chunk32/{layout}/vs_chunk64_final", final, base_final)
+                for seq, length in enumerate(lengths):
+                    if not length:
+                        torch.testing.assert_close(final[seq], initial[seq], rtol=0, atol=0)
+
+    @torch.inference_mode()
+    def test_chunk32_prefix_checkpoint_continuation(self):
+        lengths = [65, 130, 64]
+        backend, layer, cache, batch, raw, a, b = make_extend_case(
+            lengths, heads=16, chunk32=True
+        )
+        cache.conv[0] = torch.cat((cache.conv[0], torch.zeros_like(cache.conv[0][:2])))
+        cache.temporal = torch.cat((cache.temporal, torch.zeros_like(cache.temporal[:2])))
+        original_state = cache.temporal.clone()
+        original_conv = cache.conv[0].clone()
+        device = raw.device
+        backend.device = device
+        backend._mamba_chunk_size = 64
+        md = backend.forward_metadata
+        batch.mamba_prefill_track_mask_cpu = [True] * 3
+        batch.mamba_track_mask = torch.ones(3, dtype=torch.bool, device=device)
+        batch.mamba_track_indices = torch.tensor([3, 4, 5], device=device)
+        batch.mamba_track_seqlens_cpu = [65, 193, 64]
+        batch.extend_seq_lens_cpu = lengths
+        batch.extend_prefix_lens_cpu = [0, 128, 0]
+        batch.extend_prefix_lens[1] = 128
+        (
+            md.track_chunk_idx,
+            md.track_ssm_h_src,
+            md.track_ssm_h_dst,
+            md.track_ssm_h_batch_src,
+            md.track_ssm_final_src,
+            md.track_ssm_final_dst,
+            md.track_ssm_seq_idx,
+            md.track_ssm_end_locs,
+            md.track_ssm_recompute_dst,
+        ) = backend._init_track_ssm_indices_from_cpu(md.mamba_cache_indices, batch)
+        md.has_mamba_track_mask = True
+        md.track_conv_indices = torch.tensor(
+            [[61, 62, 63], [126, 127, 128], [256, 257, 258]], device=device
+        )
+        backend._prepare_mamba_track_metadata(batch)
+        self.assertEqual(md.track_ssm_h_src.tolist(), [1, 3])
+        self.assertEqual(backend.fla_chunk32_track_metadata.track_ssm_h_src.tolist(), [2, 5])
+        full = backend.forward_extend(layer, batch, raw, a, b)
+        for seq, (offset, length) in enumerate(zip((0, 65, 195), lengths)):
+            dst = seq + 3
+            src = 2 - seq
+            torch.testing.assert_close(
+                cache.conv[0][dst], raw[offset + 61:offset + 64], rtol=0, atol=0
+            )
+            prefix = make_backend([64], [src], chunk32=True)
+            prefix.graph_mode = False
+            prefix_cache = SimpleNamespace(conv=[original_conv.clone()], temporal=original_state.clone())
+            prefix.state_layer_cache = lambda layer_id: prefix_cache
+            prefix_batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                extend_prefix_lens=batch.extend_prefix_lens[seq:seq + 1],
+            )
+            tokens = slice(offset, offset + 64)
+            prefix.forward_extend(layer, prefix_batch, raw[tokens], a[tokens], b[tokens])
+            self.assert_numeric(
+                f"checkpoint/{seq}/stored_state", cache.temporal[dst], prefix_cache.temporal[src]
+            )
+            if length == 64:
+                continue
+            resume = make_backend([length - 64], [dst], chunk32=True)
+            resume.graph_mode = False
+            resume_cache = SimpleNamespace(
+                conv=[cache.conv[0].clone()], temporal=cache.temporal.clone()
+            )
+            resume.state_layer_cache = lambda layer_id: resume_cache
+            resume_batch = SimpleNamespace(
+                forward_mode=ForwardMode.EXTEND,
+                extend_prefix_lens=batch.extend_prefix_lens[seq:seq + 1] + 64,
+            )
+            suffix = slice(offset + 64, offset + length)
+            resumed = resume.forward_extend(layer, resume_batch, raw[suffix], a[suffix], b[suffix])
+            self.assert_numeric(f"checkpoint/{seq}/resume_output", resumed, full[suffix])
+            self.assert_numeric(
+                f"checkpoint/{seq}/resume_state", resume_cache.temporal[dst], cache.temporal[src]
+            )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

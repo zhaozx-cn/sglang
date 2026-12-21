@@ -1,4 +1,5 @@
 import os
+from dataclasses import replace
 from typing import Optional, Tuple, Union
 
 import torch
@@ -23,6 +24,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
+from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers.attention.linear.gdn_backend import GDNKernelDispatcher
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.mem_cache.memory_pool import MambaPool
@@ -78,6 +80,9 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         decode_backend = backends.decode
         prefill_backend = backends.prefill
         self.kernel_dispatcher = GDNKernelDispatcher(decode_backend, prefill_backend)
+        self.fla_prefill_chunk32 = (
+            envs.SGLANG_NPU_GDN_PREFILL_CHUNK32.get() and is_npu_arch35()
+        )
         self._prefill_state_views: dict[
             int, tuple[MambaPool.State, int, MambaPool.State]
         ] = {}
@@ -94,6 +99,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         return False
 
     def _prepare_mamba_track_metadata(self, forward_batch: ForwardBatch):
+        self.fla_chunk32_track_metadata = None
         if self.forward_metadata.has_mamba_track_mask:
             mamba_track_mask_indices = forward_batch.mamba_track_mask.nonzero(
                 as_tuple=True
@@ -101,6 +107,17 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             self.forward_metadata.conv_states_mask_indices = (
                 forward_batch.mamba_track_indices[mamba_track_mask_indices]
             )
+            metadata = self.forward_metadata
+            if self.fla_chunk32_indices is not None:
+                src = metadata.track_ssm_h_src
+                if src.numel():
+                    # Checkpoints stay on the scheduler's 64-token grid.
+                    # Each packed sequence starts its own 32-token grid.
+                    checkpoint_rows = src.new_tensor(self.fla_chunk32_checkpoint_rows)
+                    src = checkpoint_rows.index_select(0, src)
+                self.fla_chunk32_track_metadata = replace(
+                    metadata, track_ssm_h_src=src
+                )
 
     def prepare_gdn_inputs(
         self,
@@ -140,6 +157,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         self.fla_cu_seqlens = None
         self.fla_chunk_indices = None
         self.fla_empty_seq_indices = None
+        self.fla_chunk32_indices = None
+        self.fla_chunk32_checkpoint_rows = None
         if forward_mode.is_prefill() and not forward_mode.is_target_verify():
             self.fla_cu_seqlens = self.forward_metadata.query_start_loc.to(
                 device="cpu", dtype=torch.int64
@@ -152,6 +171,20 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 for chunk in range((end - begin + 63) // 64)
                 for index in (seq, chunk)
             ]
+            if self.fla_prefill_chunk32:
+                self.fla_chunk32_indices = []
+                self.fla_chunk32_checkpoint_rows = []
+                for seq, (begin, end) in enumerate(
+                    zip(self.fla_cu_seqlens, self.fla_cu_seqlens[1:])
+                ):
+                    first_row = len(self.fla_chunk32_indices) // 2
+                    num_chunks = (end - begin + 31) // 32
+                    self.fla_chunk32_indices.extend(
+                        index for chunk in range(num_chunks) for index in (seq, chunk)
+                    )
+                    self.fla_chunk32_checkpoint_rows.extend(
+                        range(first_row, first_row + num_chunks, 2)
+                    )
             empty_sequences = [
                 seq
                 for seq, (begin, end) in enumerate(
@@ -780,7 +813,20 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 value = value.view(
                     actual_seq_len, layer.num_v_heads, layer.head_v_dim
                 ).contiguous()
-            g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+            use_chunk32 = (
+                self.fla_chunk32_indices is not None
+                and query.dtype == torch.bfloat16
+                and query.shape[-1] == key.shape[-1] == value.shape[-1] == 128
+                and ssm_states.dtype in (torch.bfloat16, torch.float32)
+            )
+            if use_chunk32:
+                g, beta = fused_gdn_gating_without_sigmoid(
+                    layer.A_log, a, b, layer.dt_bias
+                )
+                g = g.squeeze(0)
+                beta = beta.to(value.dtype).contiguous()
+            else:
+                g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
 
             core_attn_out, last_recurrent_state, h = self.chunk_gdn(
                 query,
@@ -791,6 +837,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 ssm_states[cache_indices],
                 return_intermediate_states=forward_metadata.has_mamba_track_mask,
                 qkv_layout=qkv_layout,
+                use_chunk32=use_chunk32,
             )
 
             if last_recurrent_state is not None:
@@ -798,9 +845,15 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     ssm_states.dtype, copy=False
                 )
                 ssm_states[cache_indices] = last_recurrent_state
-            if h is not None:
+            if forward_metadata.has_mamba_track_mask:
+                track_metadata = (
+                    self.fla_chunk32_track_metadata if use_chunk32 else forward_metadata
+                )
                 self._track_mamba_state_extend(
-                    forward_batch, h, ssm_states, forward_metadata
+                    forward_batch,
+                    h.unsqueeze(0) if h is not None else None,
+                    ssm_states,
+                    track_metadata,
                 )
 
         return core_attn_out
@@ -816,12 +869,12 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         *,
         return_intermediate_states=True,
         qkv_layout="BSND",
+        use_chunk32=False,
     ):
         from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd
 
-        # The FLA prepare kernel normalizes raw Q/K. Do not normalize them
-        # again here. use_exp2 selects internal arithmetic; g remains the
-        # natural-log decay produced by fused_gdn_gating.
+        # Both kernels normalize raw Q/K. Decay g is in the natural-log
+        # domain; CHUNK32 also applies sigmoid to raw beta in the kernel.
         g = g.to(torch.float32)  # [T, Nv]
 
         # Variable-length requests share physical B=1. SGL Conv1D already
@@ -834,16 +887,18 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             beta.unsqueeze(0),
             initial_state=initial_state,
             output_final_state=True,
-            chunk_size=64,
+            chunk_size=32 if use_chunk32 else 64,
             cu_seqlens=self.fla_cu_seqlens,
-            chunk_indices=self.fla_chunk_indices,
+            chunk_indices=(
+                self.fla_chunk32_indices if use_chunk32 else self.fla_chunk_indices
+            ),
             scale=k.shape[-1] ** -0.5,
-            use_exp2=True,
+            use_exp2=not use_chunk32,
             use_qk_l2norm_in_kernel=True,
             use_gate_in_kernel=False,
-            use_beta_sigmoid_in_kernel=False,
+            use_beta_sigmoid_in_kernel=use_chunk32,
             allow_neg_eigval=False,
-            # FLA 26.10 keeps fused QK normalization but omits backward-only
+            # FLA keeps fused QK normalization but omits backward-only
             # g_cumsum/A/QK auxiliary outputs when recomputation is allowed.
             # Prefix snapshots are controlled independently below.
             disable_recompute=False,
