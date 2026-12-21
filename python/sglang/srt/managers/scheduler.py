@@ -1462,6 +1462,11 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        if self.is_mixed_chunk:
+            logger.info(
+                "Mixed chunk prefill enabled (chunked_prefill_size=%s).",
+                self.chunked_prefill_size,
+            )
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4972,6 +4977,14 @@ class Scheduler(
         )
 
         # Mixed-style chunked prefill
+        mixed_skip_reason = None
+        if self.is_mixed_chunk and not running_batch.is_empty():
+            if new_batch.return_logprob or running_batch.return_logprob:
+                mixed_skip_reason = "return_logprob"
+            elif new_batch.input_embeds is not None:
+                mixed_skip_reason = "input_embeds"
+            elif any(r.beam_group is not None for r in running_batch.reqs):
+                mixed_skip_reason = "beam_group"
         if (
             self.is_mixed_chunk
             and not running_batch.is_empty()
@@ -4990,9 +5003,21 @@ class Scheduler(
             # rows. They then sit out this step and decode on the next decode
             # step, which fits them; a mixed step does not retract them.
             if not running_batch.is_empty() and running_batch.check_decode_mem():
+                prefill_reqs = len(new_batch.reqs)
+                prefill_tokens = new_batch.extend_num_tokens
+                decode_reqs = len(running_batch.reqs)
                 running_batch.prepare_for_decode()
                 new_batch.mix_with_running(running_batch)
                 new_batch.decoding_reqs = running_batch.reqs
+                logger.info(
+                    "Mixed chunk prefill: mixed %d prefill reqs (%d tokens) "
+                    "with %d decode reqs; total_tokens=%d, batch_size=%d",
+                    prefill_reqs,
+                    prefill_tokens,
+                    decode_reqs,
+                    new_batch.extend_num_tokens,
+                    new_batch.batch_size(),
+                )
                 if not self.enable_overlap and not self.spec_algorithm.is_none():
                     # Non-overlap spec never writes the relay; stash the
                     # tails' pending tokens for the mixed input resolve.
@@ -5007,8 +5032,25 @@ class Scheduler(
                 running_batch = ScheduleBatch(
                     reqs=[], batch_is_full=running_batch.batch_is_full
                 )
+            elif self.is_mixed_chunk:
+                if running_batch.is_empty():
+                    logger.info(
+                        "Mixed chunk prefill skipped: no running decode requests "
+                        "remain after filtering in-flight completions."
+                    )
+                else:
+                    logger.info(
+                        "Mixed chunk prefill skipped: insufficient KV memory for "
+                        "%d running decode reqs.",
+                        len(running_batch.reqs),
+                    )
         else:
             new_batch.decoding_reqs = None
+            if mixed_skip_reason is not None:
+                logger.info(
+                    "Mixed chunk prefill skipped: %s is not eligible.",
+                    mixed_skip_reason,
+                )
 
         return new_batch, running_batch
 

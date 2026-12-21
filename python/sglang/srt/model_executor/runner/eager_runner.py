@@ -203,6 +203,18 @@ class EagerRunner(BaseRunner):
     ) -> Any:
         with self.model_context():
             mode = forward_batch.forward_mode
+            if mode.is_mixed():
+                num_tokens = (
+                    forward_batch.input_ids.shape[0]
+                    if forward_batch.input_ids is not None
+                    else 0
+                )
+                logger.info(
+                    "Eager runner executing mixed chunk batch: batch_size=%d, "
+                    "num_tokens=%d.",
+                    forward_batch.batch_size,
+                    num_tokens,
+                )
             if mode.is_mixed() and not is_npu() and get_cp_strategy() is None:
                 # A mixed batch is extend-shaped (decode tails are 1-token
                 # extends); run it as EXTEND. NPU keeps MIXED for its dedicated

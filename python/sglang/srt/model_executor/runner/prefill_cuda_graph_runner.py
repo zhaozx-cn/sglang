@@ -2039,6 +2039,23 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         bs = forward_batch.batch_size
         self.raw_bs = bs
 
+        if any(
+            getattr(forward_batch, field, None) == ForwardMode.MIXED
+            for field in (
+                "forward_mode",
+                "global_forward_mode",
+                "_original_forward_mode",
+            )
+        ):
+            logger.info(
+                "Prefill CUDA graph replay for mixed chunk batch: backend=%s, "
+                "num_tokens=%d, bucket=%d, batch_size=%d, replay_mode=EXTEND.",
+                self.prefill_backend_name,
+                num_tokens,
+                static_num_tokens,
+                bs,
+            )
+
         self.buffer_registry.fill_from(
             forward_batch,
             raw_bs=bs,
