@@ -432,6 +432,8 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 
         # Keep QKVZ packed so fused GDN preparation handles projection unpacking.
         # BA remains a separate projection and is split in the same fused launch.
+        # Keep QKVZ packed on NPU so FP8 uses one packed projection and the
+        # fused GDN preparation kernel, matching the vLLM path.
         self._split_qkvz_in_proj = False
         self.in_proj_qkvz = self.create_qkvz_proj(
             hidden_size=self.hidden_size,
@@ -1296,11 +1298,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
         # GDN layers need both bf16 (for the small in_proj_ba gating
         # projection) and a quantized tuple only when in_proj_qkvz can consume
         # it. Otherwise, stay on the plain AR+RMSNorm path.
-        qkvz_proj = (
-            self.linear_attn.in_proj_qkv
-            if self.linear_attn._split_qkvz_in_proj
-            else self.linear_attn.in_proj_qkvz
-        )
+        qkvz_proj = self.linear_attn.in_proj_qkvz
         accepts_fp8_input = _linear_accepts_fp8_tuple(qkvz_proj)
         boundary_fusions = _layer_fusions(config, is_nextn)
         # A subclass that brings its own residual builds the stages itself.
