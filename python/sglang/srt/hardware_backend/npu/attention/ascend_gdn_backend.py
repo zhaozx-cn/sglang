@@ -26,10 +26,10 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_hybrid_linear_attn_backend import (
     AscendMambaAttnBackendBase,
 )
-from sglang.kernels.ops.attention.gdn_prefill_gates import (
+from sglang.srt.hardware_backend.npu.attention.gdn_prefill_gates import (
     prepare_gdn_head_major_gates,
 )
-from sglang.kernels.ops.attention.gdn_prefill_store import (
+from sglang.srt.hardware_backend.npu.attention.gdn_prefill_store import (
     store_gdn_prefill_states,
 )
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
