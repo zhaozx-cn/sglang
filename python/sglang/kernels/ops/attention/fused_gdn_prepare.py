@@ -10,5 +10,11 @@ def _fake(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim):
     return (mixed_qkvz.new_empty((tokens, qkv_width)), mixed_qkvz.new_empty((tokens, num_v_heads, head_v_dim)), mixed_ba.new_empty((tokens, num_v_heads)), mixed_ba.new_empty((tokens, num_v_heads)), mixed_qkvz.new_empty((tokens, num_v_heads, head_v_dim)))
 
 @register_custom_op(fake_impl=_fake)
-def fused_gdn_prepare(mixed_qkvz: torch.Tensor, mixed_ba: torch.Tensor, qkv_width: int, num_v_heads: int, head_v_dim: int):
+def fused_gdn_prepare(
+    mixed_qkvz: torch.Tensor,
+    mixed_ba: torch.Tensor,
+    qkv_width: int,
+    num_v_heads: int,
+    head_v_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     return _impl(mixed_qkvz, mixed_ba, qkv_width, num_v_heads, head_v_dim)
