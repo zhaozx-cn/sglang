@@ -275,7 +275,15 @@ class PenaltyStatePool:
         if params:
             values = values.view(4, -1).to(torch.int32)
             tables.params.index_copy_(1, param_indices, values)
-            tables.stop_token_ids[param_indices] = stop_token_ids.view(len(params), -1)
+            # index_copy_, not `tables.stop_token_ids[param_indices] = ...`: the
+            # value is a view into the packed staging buffer whose offset is not
+            # 32-byte aligned, and the NPU IndexPut kernel faults on such a view
+            # (VEC UB alignment error). index_copy_ also avoids that kernel.
+            tables.stop_token_ids.index_copy_(
+                0,
+                param_indices,
+                stop_token_ids.view(len(params), -1).clone(),
+            )
         if histories:
             tables.counts.index_fill_(0, history_indices, 0)
             tables.lens.index_copy_(0, history_indices, lens.to(torch.int32))
