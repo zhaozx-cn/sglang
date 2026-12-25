@@ -287,26 +287,6 @@ class PrefillDelayer:
                     # engine slot_condition may never turn false, so cap the
                     # delay by max_delay_passes.
                     prev_delayed_count = prev_state.delayed_count if prev_state else 0
-                    # Log the first delayed pass of a wait so it is visible
-                    # whether insufficient running-request slots or the
-                    # queue-based batching trigger is holding prefill back.
-                    if prev_delayed_count == 0:
-                        logger.info(
-                            "PrefillDelayer delay start: slot_condition=%s "
-                            "queue_condition=%s running=%d max_running_requests=%d "
-                            "free_slots=%d max_prefill_bs=%d waiting_queue=%d "
-                            "queue_min_ratio=%s max_delay_passes=%d max_delay_ms=%.1f",
-                            slot_condition,
-                            queue_condition,
-                            global_running_batch_max,
-                            max_running_requests,
-                            max_running_requests - global_running_batch_max,
-                            global_max_prefill_bs_max,
-                            global_waiting_queue_max,
-                            self._queue_min_ratio,
-                            self._max_delay_passes,
-                            self._max_delay_ms,
-                        )
                     if prev_delayed_count < self._max_delay_passes - 1:
                         next_state = prev_state or _State()
                         next_state = next_state.bump_delayed_count()

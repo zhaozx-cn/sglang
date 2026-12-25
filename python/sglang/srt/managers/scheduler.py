@@ -4513,18 +4513,8 @@ class Scheduler(
         )
 
         if self.prefill_delayer:
-            actual_prefill_bs = 0
-            if ret is not None:
-                # A mixed-chunk batch also carries the running decode rows.
-                # The delayer sizes its slot check against the prefill rows
-                # only; counting the decode tails would inflate max_prefill_bs
-                # to the whole mixed batch and keep the slot condition true.
-                decoding_reqs = getattr(ret, "decoding_reqs", None)
-                actual_prefill_bs = ret.batch_size() - (
-                    len(decoding_reqs) if decoding_reqs else 0
-                )
             observed_prefill_bs = prefill_delayer_single_pass.finalize(
-                actual_prefill_bs=actual_prefill_bs
+                actual_prefill_bs=ret.batch_size() if ret is not None else 0
             )
             if observed_prefill_bs > 0:
                 self.max_prefill_bs = self.prefill_bs_tracker.observe_attempt(
