@@ -132,9 +132,17 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
                 weight = weight.to(f"npu:{torch.npu.current_device()}")
             scale = scale_param.data.to(weight.device)
             experts, rows, cols = weight.shape
-            quantized = torch.empty_like(weight)
+            # Match vLLM-Ascend's MXFP8 MoE layout: install the weight as
+            # contiguous [E, K, N] and the scale as [E, K // 64, N, 2] before
+            # the FRACTAL_NZ cast.  Casting the checkpoint orientation first
+            # and transposing the NZ tensor afterwards would instead produce
+            # a differently tiled NZ storage even though the logical shape is
+            # the same.
+            quantized = torch.empty(
+                experts, cols, rows, dtype=weight.dtype, device=weight.device
+            )
             mx_scale = torch.empty(
-                experts, rows, cols // 64, 2, device=weight.device, dtype=torch.uint8
+                experts, cols // 64, rows, 2, device=weight.device, dtype=torch.uint8
             )
             for expert in range(experts):
                 expert_layer = SimpleNamespace(
@@ -144,13 +152,11 @@ class NPUBlockFp8MoEMethod(Fp8MoEMethod):
                     expert_layer, self.weight_block_size, self.quant_config.scale_fmt
                 )
                 quantized[expert].view(torch.uint8).copy_(
-                    expert_layer.weight.T.view(torch.uint8)
+                    expert_layer.weight.view(torch.uint8)
                 )
-                mx_scale[expert].copy_(
-                    expert_layer.weight_scale_inv.transpose(0, 1).view(torch.uint8)
-                )
-            weight_param.data = npu_format_cast(quantized).transpose(1, 2)
-            scale_param.data = mx_scale.transpose(1, 2)
+                mx_scale[expert].copy_(expert_layer.weight_scale_inv.view(torch.uint8))
+            weight_param.data = npu_format_cast(quantized)
+            scale_param.data = mx_scale
         self._weights_prepared = True
 
         layer.dispatcher.set_quant_config(dict(self.DISPATCHER_QUANT_CONFIG))
