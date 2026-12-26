@@ -11,6 +11,18 @@ from sgl_kernel_npu.operators.attention.gdn import (
     recurrent_gated_delta_rule,
 )
 
+# vLLM-Ascend uses the FLA AscendC entry points for the decode convolution and
+# recurrent update.  Keep these imports optional so an older sgl-kernel-npu
+# installation still has the existing fallback path.
+try:
+    from fla_npu.ops.ascendc import (
+        causal_conv1d_update as _fla_causal_conv1d_update,
+        recurrent_gated_delta_rule as _fla_recurrent_gated_delta_rule,
+    )
+except (ImportError, AttributeError, RuntimeError, OSError):  # pragma: no cover - optional runtime
+    _fla_causal_conv1d_update = None
+    _fla_recurrent_gated_delta_rule = None
+
 try:
     # Only newer sgl-kernel-npu wheels carry the fused decode operator. Keep the
     # rest of the backend importable with an older wheel installed.
@@ -61,6 +73,47 @@ _MEGA_GDN_REPORTED = set()
 
 
 @cache
+def _fla_recurrent_decode_supports_fusion() -> bool:
+    """Whether FLA exposes vLLM-Ascend's fused decode arguments.
+
+    The older wrapper has the same function name but only accepts preprocessed
+    Q/K/g/beta.  Checking the signature once lets us select the operator that
+    produces the vLLM sequence without breaking older wheels.
+    """
+    if _fla_recurrent_gated_delta_rule is None:
+        return False
+    required = {
+        "use_qk_l2norm_in_kernel",
+        "use_gate_in_kernel",
+        "use_beta_sigmoid_in_kernel",
+        "A_log",
+        "dt_bias",
+    }
+    try:
+        candidate = _fla_recurrent_gated_delta_rule
+        # Hybrid FLA wheels expose a thin ``*args, **kwargs`` wrapper and keep
+        # the real signature on the direct AscendC resolver.
+        try:
+            from fla_npu.ops import ascendc
+
+            resolver = getattr(ascendc, "_get_direct_op", None)
+            if resolver is not None:
+                candidate = resolver("npu_recurrent_gated_delta_rule")
+        except (ImportError, AttributeError, RuntimeError, TypeError, ValueError):
+            pass
+        return required.issubset(signature(candidate).parameters)
+    except (TypeError, ValueError):
+        return False
+
+
+def _decode_cache_indices(cache_indices: torch.Tensor, batch: int) -> torch.Tensor:
+    """Return one contiguous state slot per decode row."""
+    if cache_indices.ndim == 1:
+        return cache_indices[:batch].to(torch.int32).contiguous()
+    return cache_indices.reshape(-1)[:batch].to(torch.int32).contiguous()
+
+
+@cache
 def _fla_chunk_gdn_options():
     from fla_npu.ops.ascendc import npu_chunk_gated_delta_rule_fwd
 
@@ -81,6 +134,8 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
     """
 
     def __init__(self, model_runner: ModelRunner):
+        # Set to 0 before graph capture for older contiguous-only FLA wheels.
+        self._fla_strided_decode = os.getenv("SGLANG_NPU_GDN_STRIDED_DECODE", "1") != "0"
         super().__init__(model_runner)
         self.conv_states_shape = torch.Size(
             (
@@ -185,6 +240,19 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             self.actual_seq_lengths = torch.diff(
                 self.forward_metadata.query_start_loc
             ).to(torch.int32)
+
+        # FLA's recurrent AscendC ABI uses a cu-seqlens-compatible vector with
+        # a leading zero followed by one length per request: [0, L_0, ...].
+        # SGLang's ``actual_seq_lengths`` is intentionally kept as the legacy
+        # B-element length vector for the other GDN kernels, so keep a separate
+        # buffer for the FLA call and build it once per forward.
+        self.fla_actual_seq_lengths = torch.empty(
+            [bs + 1], dtype=torch.int32, device=cache_indices.device
+        )
+        self.fla_actual_seq_lengths[0].zero_()
+        self.fla_actual_seq_lengths[1:].copy_(self.actual_seq_lengths)
+        # Reset even when a different graph bucket or pipeline stage is captured.
+        self._fla_decode_first_layer = None
 
         # The FLA launcher consumes host int arrays. Prepare them once per
         # forward, rather than synchronizing the same sequence boundaries in
@@ -292,7 +360,15 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         # must know whether this call already normalized its result. Reset first:
         # every path that does not set it back to True leaves the norm outside.
         layer.output_norm_fused = False
-        if z is not None and output_norm is not None:
+        # When the recurrent compatibility path is selected, keep the
+        # convolution and recurrent update as separate FLA operators.  Mega
+        # decode has a different fused sequence and would hide the operators
+        # that vLLM-Ascend profiles, so it is deliberately bypassed here.
+        if (
+            z is not None
+            and output_norm is not None
+            and not envs.SGLANG_NPU_GDN_DECODE_RECURRENT_KERNEL.get()
+        ):
             fused_out = self._mega_gdn_decode(
                 layer=layer,
                 mixed_qkv=mixed_qkv,
@@ -313,7 +389,10 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                     layer_id=layer.layer_id,
                 )
                 return fused_out
-        elif "no_z_or_norm" not in _MEGA_GDN_REPORTED:
+        elif (
+            (z is None or output_norm is None)
+            and "no_z_or_norm" not in _MEGA_GDN_REPORTED
+        ):
             _MEGA_GDN_REPORTED.add("no_z_or_norm")
             print(
                 f"[MEGA_GDN] layer {layer.layer_id}: z/output_norm not provided "
@@ -322,17 +401,57 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 flush=True,
             )
 
-        mixed_qkv = torch.ops.npu.causal_conv1d(
-            mixed_qkv,
-            self._get_conv_weights_t(layer),
-            conv_states=conv_states,
-            bias=layer.bias,
-            query_start_loc=query_start_loc,
-            cache_indices=cache_indices,
-            activation_mode=1,
-            pad_slot_id=-1,
-            run_mode=1,
-        )
+        # vLLM-Ascend's decode path uses fla_npu's ``CausalConv1d`` entry
+        # point.  The NPU state allocator already converts the SGLang
+        # ``(channels, width)`` config into the native ``[slot, width,
+        # channels]`` layout.  Do not transpose it here: FLA validates the
+        # last dimension against the packed QKV width.  Keep the existing
+        # custom op as a fallback for wheels that do not ship the FLA update
+        # kernel.
+        if (
+            envs.SGLANG_NPU_GDN_DECODE_RECURRENT_KERNEL.get()
+            and _fla_causal_conv1d_update is not None
+        ):
+            try:
+                mixed_qkv = _fla_causal_conv1d_update(
+                    mixed_qkv,
+                    conv_states,
+                    self._get_conv_weights_t(layer),
+                    bias=layer.bias,
+                    activation="silu" if layer.activation else None,
+                    conv_state_indices=_decode_cache_indices(
+                        cache_indices, mixed_qkv.shape[0]
+                    ),
+                    query_start_loc=query_start_loc.to(torch.int32),
+                    max_query_len=1,
+                    null_block_id=0,
+                    out=torch.empty_like(mixed_qkv),
+                )
+            except (TypeError, ValueError, RuntimeError):
+                # Older FLA wheels fall back to the installed SGLang operator.
+                mixed_qkv = torch.ops.npu.causal_conv1d(
+                    mixed_qkv,
+                    self._get_conv_weights_t(layer),
+                    conv_states=conv_states,
+                    bias=layer.bias,
+                    query_start_loc=query_start_loc,
+                    cache_indices=cache_indices,
+                    activation_mode=1,
+                    pad_slot_id=-1,
+                    run_mode=1,
+                )
+        else:
+            mixed_qkv = torch.ops.npu.causal_conv1d(
+                mixed_qkv,
+                self._get_conv_weights_t(layer),
+                conv_states=conv_states,
+                bias=layer.bias,
+                query_start_loc=query_start_loc,
+                cache_indices=cache_indices,
+                activation_mode=1,
+                pad_slot_id=-1,
+                run_mode=1,
+            )
 
         query, key, value = torch.split(
             mixed_qkv,
@@ -347,6 +466,7 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         if (
             envs.SGLANG_NPU_GDN_DECODE_RECURRENT_KERNEL.get()
             and mixed_qkv.dtype == torch.bfloat16
+            and _fla_recurrent_gated_delta_rule is not None
         ):
             core_attn_out = self._decode_recurrent_kernel(
                 layer=layer,
@@ -618,6 +738,29 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         # Match the shape every other decode path returns: [1, tokens, nv, dv].
         return core_attn_out.unsqueeze(0)
 
+    def _decode_fla_metadata(self, layer_id, batch, cache_indices, query_start_loc):
+        """Record one metadata update inside each captured decode graph."""
+        # Capture can follow warmup without another prepare_gdn_inputs call.
+        # Always record tensor operations on the first participating layer.
+        # Replay then reads the live offsets and slots, never warmup values.
+        first = self._fla_decode_first_layer
+        if first is None or first == layer_id:
+            self._fla_decode_first_layer = layer_id
+            lengths = self.fla_actual_seq_lengths
+            lengths[0].zero_()
+            torch.sub(
+                query_start_loc[1 : batch + 1],
+                query_start_loc[:batch],
+                out=lengths[1:],
+            )
+            slots = _decode_cache_indices(cache_indices, batch)
+            # Repeated boundaries encode padding. Keep the sentinel out of
+            # recurrent state addressing without modifying convolution slots.
+            self._fla_decode_safe_slots = torch.where(
+                lengths[1:].gt(0), slots, torch.zeros_like(slots)
+            )
+        return self.fla_actual_seq_lengths, self._fla_decode_safe_slots
+
     def _decode_recurrent_kernel(
         self,
         *,
@@ -631,37 +774,65 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
         cache_indices: torch.Tensor,
         query_start_loc: torch.Tensor,
     ) -> torch.Tensor:
-        """Decode one token per request with fla_npu's recurrent kernel.
+        """Use the FLA decode ABI, retaining the legacy gate fallback."""
+        actual_seq_lengths, state_indices = self._decode_fla_metadata(
+            layer.layer_id, query.shape[1], cache_indices, query_start_loc
+        )
 
-        Same operator vLLM-ascend uses for decode. Unlike ``fused_gdn_decode``
-        it does not normalize Q/K or apply the beta sigmoid inside the kernel,
-        so both are done here; ``g`` stays the natural-log decay produced by
-        ``fused_gdn_gating`` and the kernel applies ``exp``.
-        """
-        from fla_npu.ops.ascendc import recurrent_gated_delta_rule
-        from sgl_kernel_npu.fla.l2norm import l2norm_fwd
+        if _fla_recurrent_decode_supports_fusion():
+            # FLA main accepts offset views into packed [T, Q+K+V].
+            # Keep each tensor's row stride and storage offset intact.
+            q, k, v = query.squeeze(0), key.squeeze(0), value.squeeze(0)
+            if not self._fla_strided_decode or any(
+                x.shape[-1] != 128 or x.stride(-1) != 1 or x.stride(-2) != 128
+                for x in (q, k, v)
+            ):
+                q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+            out = _fla_recurrent_gated_delta_rule(
+                q,
+                k,
+                v,
+                ssm_states,
+                beta=b.to(v.dtype).contiguous(),
+                scale=layer.head_k_dim**-0.5,
+                actual_seq_lengths=actual_seq_lengths,
+                ssm_state_indices=state_indices,
+                g=a.contiguous(),
+                use_qk_l2norm_in_kernel=True,
+                use_gate_in_kernel=True,
+                use_beta_sigmoid_in_kernel=True,
+                A_log=layer.A_log,
+                # The fused FLA ABI requires the decay bias in FP32 even when
+                # the checkpoint stores it as BF16. Reuse the cached conversion
+                # used by Mega GDN so graph capture does not allocate/cast on
+                # every decode step.
+                dt_bias=self._get_mega_gdn_fp32_param(layer, "dt_bias"),
+            )
+            return out.unsqueeze(0)
 
-        g, beta = fused_gdn_gating(layer.A_log, a, b, layer.dt_bias)
+        # fla_npu's recurrent operator applies sigmoid(beta) internally.  The
+        # SGLang gate helper returns sigmoid(beta) as its second output, so use
+        # only its decay output and forward the raw B projection unchanged.
+        g, _ = fused_gdn_gating_without_sigmoid(layer.A_log, a, b, layer.dt_bias)
         g = g.reshape(-1, layer.num_v_heads).contiguous()
-        beta = beta.reshape(-1, layer.num_v_heads).to(query.dtype).contiguous()
+        beta = b.reshape(-1, layer.num_v_heads).to(query.dtype).contiguous()
 
-        q = l2norm_fwd(query.squeeze(0).contiguous())
-        k = l2norm_fwd(key.squeeze(0).contiguous())
+        # The FLA AscendC recurrent op already performs Q/K L2 normalization
+        # and sigmoid(beta) internally.  Passing pre-normalized Q/K or a
+        # sigmoid beta here would duplicate those transforms and change the
+        # result, while also reintroducing the extra kernels we are removing.
+        q = query.squeeze(0).contiguous()
+        k = key.squeeze(0).contiguous()
         v = value.squeeze(0).contiguous()
 
-        # The operator walks cumulative sequence lengths ([0, 1, 2, ...] for
-        # one token per request) and one state slot per token.
-        cu_seqlens = query_start_loc.to(torch.int32)
-        state_indices = cache_indices.to(torch.int32).reshape(-1)
-
-        out = recurrent_gated_delta_rule(
+        out = _fla_recurrent_gated_delta_rule(
             q,
             k,
             v,
             ssm_states,
             beta=beta,
             scale=layer.head_k_dim**-0.5,
-            actual_seq_lengths=cu_seqlens,
+            actual_seq_lengths=actual_seq_lengths,
             ssm_state_indices=state_indices,
             g=g,
         )
@@ -1036,7 +1207,15 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
             actual_seq_lengths = torch.full(
                 [batch_size], seq_len, dtype=torch.int32, device=cache_indices.device
             )
-            ssm_state_indices = self.forward_metadata.mamba_cache_indices_gdn
+            # `mamba_cache_indices_gdn` is populated only for speculative
+            # verify. Decode graph replay uses the regular one-token state
+            # slots; the GDN list is still filled with the pad sentinel (-1),
+            # which makes RecurrentGatedDeltaRule access an invalid address.
+            ssm_state_indices = (
+                self.forward_metadata.mamba_cache_indices_gdn
+                if intermediate_state is not None
+                else self.forward_metadata.mamba_cache_indices
+            )
         else:
             num_accept_tokens = self.num_accept_tokens
             actual_seq_lengths = self.actual_seq_lengths

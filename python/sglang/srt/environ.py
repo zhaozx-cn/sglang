@@ -1372,8 +1372,10 @@ class Envs:
     SGLANG_NPU_PREFILL_PIECEWISE_COMPILER = EnvStr("eager")
     # Decode GDN with fla_npu's recurrent_gated_delta_rule (one sequential
     # kernel per request, the operator vLLM-ascend uses for decode) instead of
-    # the fused_gdn_decode path. Q/K L2 norm and the beta sigmoid are then done
-    # outside the kernel. Opt-in for A/B and accuracy validation.
+    # the fused_gdn_decode path. Newer FLA wheels fuse Q/K normalization, gate
+    # activation and beta sigmoid in that recurrent operator; older wheels keep
+    # the compatible preprocessed fallback. Set to 0 for an A/B comparison
+    # against the legacy fused_gdn_decode path.
     SGLANG_NPU_GDN_DECODE_RECURRENT_KERNEL = EnvBool(False)
     # Use the fused A5 FLA CHUNK32 prefill kernel for compatible layers.
     SGLANG_NPU_GDN_PREFILL_CHUNK32 = EnvBool(True)
