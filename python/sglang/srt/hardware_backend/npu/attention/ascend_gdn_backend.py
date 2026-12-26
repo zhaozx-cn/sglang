@@ -493,17 +493,14 @@ class AscendGDNAttnBackend(AscendMambaAttnBackendBase):
                 query_start_loc=query_start_loc,
             )
 
-        # A layer may fall back while Mega decode is enabled. Keep it in
-        # the same tracking scheme so a fallback at the last layer still
-        # copies all finalized states.
+        # All decode paths finalize the same pools. Track once at the last
+        # local Mamba layer, retaining the per-layer fallback for other layouts.
         self._track_mamba_state_decode(
             forward_batch,
             conv_states,
             ssm_states,
             cache_indices,
-            layer_id=(
-                layer.layer_id if envs.SGLANG_NPU_GDN_MEGA_DECODE.get() else None
-            ),
+            layer_id=layer.layer_id,
         )
         return core_attn_out
 
